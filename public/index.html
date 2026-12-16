@@ -1,0 +1,252 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Private TV</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8'/%3E%3Cpath d='M12 9v14l11-7z' fill='white'/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <div id="shell" class="shell">
+    <aside class="panel playlists sidebar">
+      <div class="brand"><span class="brand-mark" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M8 5.5v13l10.5-6.5z" fill="currentColor"/></svg></span><span>Private TV</span></div>
+      <nav class="side-nav" aria-label="Views">
+        <button id="navHome" class="nav-item" aria-current="page">Home</button>
+      </nav>
+      <nav class="tabs rail-tabs" role="tablist" aria-label="Section">
+        <button id="tabTv" role="tab" data-section="tv" aria-selected="true">Live TV</button>
+        <button id="tabMovies" role="tab" data-section="movies" aria-selected="false">Movies</button>
+        <button id="tabDocs" role="tab" data-section="docs" aria-selected="false">Documentaries</button>
+      </nav>
+      <div class="rail-head">
+        <h2 id="playlistsHeading">TV playlists</h2>
+      </div>
+      <button id="addPlaylistBtn" class="primary add-rail">+ Add playlist</button>
+      <ul id="browseList" class="playlist-list browse-list" hidden></ul>
+      <ul id="playlistList" class="playlist-list"></ul>
+      <p id="noPlaylists" class="empty">No playlists yet. Add an M3U file or URL, or drop files below.</p>
+      <div id="dropZone" class="dropzone" role="button" tabindex="0" aria-label="Drop videos or playlists here, or click to choose files">
+        <svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true"><path d="M12 16V4m0 0l-4.5 4.5M12 4l4.5 4.5M4 15v3a2 2 0 002 2h12a2 2 0 002-2v-3" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>
+        <div id="dropTitle" class="drop-title">Drop videos or playlists</div>
+        <div id="dropSub" class="drop-sub">or click to browse</div>
+        <div id="dropBar" class="drop-bar" hidden><span></span></div>
+      </div>
+      <input id="dropInput" type="file" multiple hidden
+        accept="video/*,audio/*,.m3u,.m3u8,.mkv,.ts,.m2ts,.flv,.mov,.avi,.srt,.vtt,.ass,.ssa,.torrent,audio/x-mpegurl,application/vnd.apple.mpegurl">
+      <input id="subsFileInput" type="file" hidden accept=".srt,.vtt,.ass,.ssa,text/vtt">
+    </aside>
+
+  <div class="main-col">
+  <header class="topbar">
+    <button id="sidebarToggle" class="icon-btn" title="Show or hide the sidebar (P)" aria-label="Show or hide the sidebar" aria-expanded="true">
+      <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="3" fill="none" stroke="currentColor" stroke-width="1.5"/><path d="M9 4v16" stroke="currentColor" stroke-width="1.5"/></svg>
+    </button>
+    <label class="top-search">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="M20 20l-4-4"/></svg>
+      <input id="topSearch" type="search" placeholder="Search channels or what's on" autocomplete="off" aria-label="Search">
+      <kbd>/</kbd>
+    </label>
+    <div id="regionRow" class="row top-region" hidden>
+          <select id="regionFilter" aria-label="Country or region" hidden><option value="">All countries</option></select>
+          <div class="picker" id="regionPicker">
+            <button id="regionBtn" class="picker-btn" aria-haspopup="listbox" aria-expanded="false"></button>
+            <div id="regionPanel" class="picker-panel" hidden>
+              <input id="regionSearch" type="search" placeholder="Find a country" autocomplete="off">
+              <ul id="regionList" role="listbox"></ul>
+            </div>
+          </div>
+        </div>
+    <div class="top-spacer"></div>
+    <button id="nowChip" class="now-chip" hidden></button>
+  </header>
+
+  <main id="layout" class="layout">
+    <section id="homeView" class="home" hidden></section>
+    <section class="panel channels">
+      <div id="archiveView" class="archive-view" hidden>
+        <div class="channel-tools">
+          <div class="archive-head">
+            <div class="archive-title" id="archiveTitle">Free films</div>
+            <div class="muted small" id="archiveSub">Public-domain films from the Internet Archive</div>
+          </div>
+          <select id="archiveSource" aria-label="Source"></select>
+          <input id="archiveSearch" type="search" placeholder="Search titles, genres, directors" autocomplete="off">
+          <div class="row">
+            <select id="archiveCollection" aria-label="Collection"></select>
+            <select id="archiveSort" aria-label="Sort">
+              <option value="popular">Most watched</option>
+              <option value="newest">Recently added</option>
+              <option value="oldestAdded">Added longest ago</option>
+              <option value="yearNew">Newest release first</option>
+              <option value="year">Oldest release first</option>
+              <option value="title">A to Z</option>
+              <option value="titleDesc">Z to A</option>
+            </select>
+          </div>
+          <div class="counts small"><span id="archiveCount"></span></div>
+        </div>
+        <ul id="archiveList" class="channel-list archive-list"></ul>
+      </div>
+      <div id="freeView" class="archive-view free-view" hidden>
+        <div class="channel-tools">
+          <div class="archive-head">
+            <div class="archive-title">Free live channels</div>
+            <div class="muted small">Free live channels that services and broadcasters publish themselves, as listed by the open Free-TV and iptv-org projects. Add a service to get its channels as a playlist you can refresh.</div>
+          </div>
+        </div>
+        <ul id="freeList" class="channel-list archive-list free-list"></ul>
+      </div>
+      <div id="channelView" class="channel-view">
+      <div class="channel-tools">
+        <input id="search" type="search" placeholder="Search channels or what's on  ( / )" autocomplete="off">
+        <div class="row">
+          <select id="groupFilter" aria-label="Group"><option value="">All groups</option></select>
+          <button id="favToggle" class="ghost" title="Show favorites only">☆ Favorites</button>
+        </div>
+        <div class="row">
+          <button id="checkBtn" class="ghost" title="Test each stream in the list and mark whether it's likely to play">Check streams</button>
+          <button id="playableToggle" class="ghost" title="Hide channels that are offline or can't play in a browser">Playable only</button>
+        </div>
+        <div class="counts small"><span id="channelCount"></span><span id="guideStatus"></span><span id="healthStatus"></span></div>
+      </div>
+      <div id="listHead" class="list-head" hidden><span>Channel</span><span>On now</span></div>
+      <ul id="channelList" class="channel-list"></ul>
+      </div>
+    </section>
+
+    <section class="panel player">
+      <div class="video-wrap">
+        <video id="video" controls playsinline x-webkit-airplay="allow"></video>
+        <iframe id="embedFrame" class="embed-frame" hidden title="Video player" allow="autoplay; fullscreen; picture-in-picture; encrypted-media" allowfullscreen referrerpolicy="strict-origin-when-cross-origin"></iframe>
+        <div id="overlay" class="overlay">Pick a channel to start watching</div>
+      </div>
+      <div class="now-playing">
+        <img id="npLogo" class="np-logo" alt="" hidden>
+        <div class="np-text">
+          <div id="npTitle" class="np-title">Nothing playing</div>
+          <div id="npMeta" class="muted small"></div>
+        </div>
+        <div class="np-actions">
+          <button id="prevBtn" title="Previous (↑ or PageUp)">⏮</button>
+          <button id="nextBtn" title="Next (↓ or PageDown)">⏭</button>
+          <button id="favBtn" title="Favorite">☆</button>
+          <button id="copyBtn" title="Copy stream URL">⧉</button>
+          <div class="subs-wrap">
+            <button id="subsBtn" title="Subtitles (C)" aria-haspopup="dialog" aria-expanded="false"></button>
+            <div id="subsPanel" class="subs-panel" hidden>
+              <div class="subs-head">Subtitles</div>
+              <ul id="subsList" class="subs-list"></ul>
+              <div class="subs-actions">
+                <button id="subsAddFile" class="ghost"></button>
+                <button id="subsEmbeddedBtn" class="ghost"></button>
+                <button id="subsSearchBtn" class="ghost"></button>
+              </div>
+              <div id="subsEmbedded" class="subs-section" hidden></div>
+              <div id="subsSearch" class="subs-section" hidden>
+                <div class="row">
+                  <input id="osQuery" type="search" placeholder="Title, e.g. The Matrix 1999">
+                  <input id="osLang" type="text" placeholder="en" maxlength="12" class="lang-input" title="Language codes, comma separated (en, es, pt-br)">
+                </div>
+                <button id="osGo" class="primary small-btn">Search</button>
+                <ul id="osResults" class="subs-results"></ul>
+              </div>
+              <div id="subsSettings" class="subs-section subs-settings">
+                <label>OpenSubtitles API key
+                  <input id="osKey" type="password" placeholder="Free key from opensubtitles.com/consumers" autocomplete="off">
+                </label>
+                <label>Preferred language
+                  <input id="subLangPref" type="text" placeholder="en" maxlength="5">
+                </label>
+                <button id="subsSaveSettings" class="ghost small-btn">Save</button>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+      <div id="torrentStats" class="torrent-stats" hidden></div>
+      <div id="npGuide" class="np-guide" hidden>
+        <div id="npSource" class="np-guide-source"></div>
+        <div id="npNow"></div>
+        <div id="npStream" class="np-guide-next" hidden></div>
+        <div id="npNext" class="np-guide-next"></div>
+      </div>
+      <section id="guideStrip" class="guide-strip" hidden></section>
+      <details class="help">
+        <summary>Shortcuts, AirPlay and status icons</summary>
+        <p><kbd>Space</kbd> play or pause · <kbd>↑</kbd><kbd>↓</kbd> previous or next channel · <kbd>F</kbd> fullscreen · <kbd>M</kbd> mute · <kbd>/</kbd> search · <kbd>P</kbd> show or hide playlists · <kbd>C</kbd> subtitles</p>
+        <p id="ffmpegStatus"></p>
+        <p class="airplay-row"><label><input type="checkbox" id="airplayToggle"> AirPlay sharing</label> <span id="airplayStatus" class="muted"></span></p>
+        <p class="legend" id="legend"></p>
+      </details>
+    </section>
+  </main>
+  </div>
+  </div>
+
+  <dialog id="addDialog">
+    <form id="addForm" method="dialog">
+      <h3>Add a playlist</h3>
+      <label>Name (optional)
+        <input id="plName" type="text" placeholder="My channels">
+      </label>
+      <div class="tabs" role="tablist">
+        <button type="button" class="tab active" data-tab="url">URL or file path</button>
+        <button type="button" class="tab" data-tab="file">Upload file</button>
+        <button type="button" class="tab" data-tab="paste">Paste text</button>
+        <button type="button" class="tab" data-tab="xtream">Xtream Codes</button>
+        <button type="button" class="tab" data-tab="torrent">Torrent</button>
+      </div>
+      <div class="tab-body" data-body="url">
+        <input id="plSource" type="text" placeholder="https://example.com/list.m3u  or  ~/Movies/list.m3u">
+        <p class="muted small">URLs and file paths can be refreshed later to pick up changes.</p>
+      </div>
+      <div class="tab-body" data-body="file" hidden>
+        <input id="plFile" type="file" accept=".m3u,.m3u8,audio/x-mpegurl,application/vnd.apple.mpegurl,text/plain">
+        <p class="muted small">Relative paths inside an uploaded file can't be resolved. Use a file path instead if your playlist points to local videos.</p>
+      </div>
+      <div class="tab-body" data-body="paste" hidden>
+        <textarea id="plText" rows="8" placeholder="#EXTM3U&#10;#EXTINF:-1,My channel&#10;https://example.com/stream.m3u8"></textarea>
+      </div>
+      <div class="tab-body" data-body="xtream" hidden>
+        <div class="xt-grid">
+          <input id="xtServer" type="text" placeholder="Server, e.g. http://provider.tv:8080" autocomplete="off">
+          <input id="xtUser" type="text" placeholder="Username" autocomplete="off">
+          <input id="xtPass" type="password" placeholder="Password" autocomplete="new-password">
+        </div>
+        <div class="xt-kinds">
+          <label class="check"><input id="xtLive" type="checkbox" checked> Live TV</label>
+          <label class="check"><input id="xtMovies" type="checkbox"> Movies</label>
+          <label class="check"><input id="xtSeries" type="checkbox"> Series</label>
+        </div>
+        <p class="muted small">Each one becomes its own playlist. Live TV gets the provider's TV guide. Your login is saved only on this computer, in <code>data/playlists.json</code>.</p>
+      </div>
+      <div class="tab-body" data-body="torrent" hidden>
+        <input id="tMagnet" type="text" placeholder="magnet:?xt=urn:btih:…" autocomplete="off">
+        <p class="muted small">Or choose a .torrent file:</p>
+        <input id="tFile" type="file" accept=".torrent,application/x-bittorrent">
+        <p class="muted small">Its video and audio files become a playlist and stream while they download. Downloads are kept in <code>data/torrents</code> until you remove the playlist. Only add torrents you have the right to download.</p>
+      </div>
+      <p id="addError" class="error" hidden></p>
+      <div class="dialog-actions">
+        <button type="button" id="cancelAdd" class="ghost">Cancel</button>
+        <button type="submit" id="submitAdd" class="primary">Add</button>
+      </div>
+    </form>
+  </dialog>
+
+  <div id="dropOverlay" class="drop-overlay" hidden>
+    <div class="drop-overlay-inner">
+      <div class="drop-overlay-title">Drop to add</div>
+      <div class="drop-sub">Video files go to “Dropped videos”. M3U and .torrent files become playlists. Subtitle files attach to what's playing.</div>
+    </div>
+  </div>
+
+  <div id="toast" class="toast" hidden></div>
+
+  <script src="vendor/hls.min.js"></script>
+  <script src="vendor/mpegts.js"></script>
+  <script src="app.js"></script>
+  <script src="home.js"></script>
+</body>
+</html>

@@ -1,0 +1,17 @@
+{
+  "name": "private-tv-player",
+  "version": "1.0.0",
+  "description": "A local web app that plays videos and live streams from M3U playlists.",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "engines": {
+    "node": ">=22"
+  },
+  "license": "MIT",
+  "private": true,
+  "dependencies": {
+    "webtorrent": "^3.0.21"
+  }
+}
