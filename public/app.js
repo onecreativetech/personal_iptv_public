@@ -1267,10 +1267,9 @@ function mediaCard({ item, index }, onPlay) {
   mono.className = 'thumb-title';
   mono.textContent = title;
   thumb.append(mono);
-  const src = srcOf(item);
   const tor = /^torrent:([0-9a-f]{40})\/(\d+)$/i.exec(item.url);
-  const picture = item.logo || (state.ffmpeg && (tor ? fileProgress(tor) === 1 : isLocal(item.url)) ? `/api/playlists/${src.id}/thumb/${src.index}` : '');
-  if (picture) thumb.prepend(thumbImg(picture));
+  if (item.logo) thumb.prepend(thumbImg(item.logo));
+  else if (tor ? fileProgress(tor) === 1 : isLocal(item.url)) thumb.prepend(stillImg(item));
 
   if (item.duration > 0) {
     const d = document.createElement('span');
@@ -1354,6 +1353,72 @@ function thumbImg(src) {
   img.onload = () => img.parentElement && img.parentElement.classList.add('has-img');
   img.onerror = () => img.remove();
   return img;
+}
+
+// A still for a video on this computer. ffmpeg makes it on the server; when it
+// can't, the browser opens the video out of sight and takes one itself.
+const stillUrl = (url) => `/api/thumb?url=${encodeURIComponent(url)}`;
+const noStill = new Set(); // videos this browser couldn't take a still from
+let stillQueue = Promise.resolve(); // one at a time
+
+function stillImg(item) {
+  const img = thumbImg(stillUrl(item.url));
+  img.onerror = () => {
+    const thumb = img.parentElement;
+    img.remove();
+    if (noStill.has(item.url)) return;
+    stillQueue = stillQueue.then(async () => {
+      if (!thumb || !thumb.isConnected || noStill.has(item.url)) return;
+      const jpg = await grabStill(item).catch(() => null);
+      if (!jpg) { noStill.add(item.url); return; }
+      await fetch(stillUrl(item.url), { method: 'PUT', body: jpg }).catch(() => {});
+      const src = URL.createObjectURL(jpg);
+      const own = thumbImg(src);
+      own.addEventListener('load', () => URL.revokeObjectURL(src));
+      thumb.prepend(own);
+    });
+  };
+  return img;
+}
+
+async function grabStill(item) {
+  if (guessKind(item.fileName || item.url) !== 'native') return null;
+  const { src } = buildDirectAttempts(item.url, item)[0];
+  const v = document.createElement('video');
+  const until = (event) => new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error('timeout')), 15000);
+    v.addEventListener(event, () => { clearTimeout(timer); resolve(); }, { once: true });
+    v.addEventListener('error', () => { clearTimeout(timer); reject(new Error('unreadable')); }, { once: true });
+  });
+  v.muted = true;
+  v.playsInline = true;
+  v.preload = 'auto';
+  try {
+    const ready = until('loadeddata');
+    v.src = src.startsWith('/torrent/') ? `${src}?still` : src;
+    await ready;
+    if (!v.videoWidth) return null; // sound only
+    const canvas = document.createElement('canvas');
+    canvas.width = 640;
+    canvas.height = Math.round((640 * v.videoHeight) / v.videoWidth);
+    const ctx = canvas.getContext('2d', { willReadFrequently: true });
+    const length = Number.isFinite(v.duration) ? v.duration : 0;
+    // A few minutes in, or a bit later if that spot is a black frame.
+    for (const part of [0.2, 0.3, 0.45]) {
+      const seeked = until('seeked');
+      v.currentTime = Math.min(length * part, 3000 * part);
+      await seeked;
+      ctx.drawImage(v, 0, 0, canvas.width, canvas.height);
+      const px = ctx.getImageData(0, 0, canvas.width, canvas.height).data;
+      let light = 0;
+      for (let i = 0; i < px.length; i += 400) light += px[i] + px[i + 1] + px[i + 2];
+      if (light / (px.length / 400) / 3 > 16) break;
+    }
+    return await new Promise((resolve) => canvas.toBlob(resolve, 'image/jpeg', 0.82));
+  } finally {
+    v.removeAttribute('src');
+    v.load();
+  }
 }
 
 // How far each title was watched, in percent.
@@ -2140,6 +2205,7 @@ async function loadSubtitles(item) {
       if (sub.lang) tr.srclang = sub.lang;
       tr.src = `/subtitles/${sub.id}.vtt`;
       tr.dataset.sub = sub.id;
+      tr.addEventListener('load', tidyCues);
       video.append(tr);
     }
     // What was picked for this video last time, otherwise the preferred language.
@@ -2276,6 +2342,30 @@ function selectSubtitle(key, remember = true) {
   // On AirPlay, subtitles travel inside the stream, so the TV's source changes with them.
   if (video.webkitCurrentPlaybackTargetIsWireless && remember) onAirplayChange(true).catch((err) => toast(err.message));
 }
+
+// Subtitles sit centered, one row up from the bottom edge, whatever position the
+// file asks for. Ones placed at the top stay there, since they avoid text on screen.
+const tidiedCues = new WeakSet();
+function tidyCues() {
+  for (const { track } of subtitleTracks()) {
+    if (track.mode !== 'showing') continue;
+    for (const cue of track.cues || []) {
+      if (tidiedCues.has(cue)) continue;
+      tidiedCues.add(cue);
+      const atTop = typeof cue.line === 'number' && cue.line >= 0 && cue.line < (cue.snapToLines ? 6 : 50);
+      try {
+        cue.region = null;
+        cue.align = 'center';
+        cue.position = 'auto';
+        cue.size = 100;
+        if (atTop) continue;
+        cue.snapToLines = true;
+        cue.line = -1 - String(cue.text).trim().split('\n').length;
+      } catch { /* a track the browser draws itself */ }
+    }
+  }
+}
+for (const event of ['progress', 'timeupdate', 'seeking']) video.addEventListener(event, tidyCues);
 
 // Re-apply the chosen track after the engine reloads the video.
 function reapplySubtitle() {
@@ -3021,12 +3111,12 @@ async function updateDownloads() {
   for (const el of document.querySelectorAll('.pl-dl')) paintRailBar(el);
   for (const el of document.querySelectorAll('.mcard .dl:not([hidden])')) {
     paintFileBar(el);
-    if (!el.hidden || !state.ffmpeg || !state.torrents[el.dataset.hash]) continue;
+    if (!el.hidden || !state.torrents[el.dataset.hash]) continue;
     // Just finished: the card can show a still now.
     const card = el.closest('.mcard');
     const item = state.current && state.current.items[card.dataset.index];
     if (item && item.url.toLowerCase() === `torrent:${el.dataset.hash}/${el.dataset.file}` && !card.querySelector('img')) {
-      card.querySelector('.thumb').prepend(thumbImg(`/api/playlists/${srcOf(item).id}/thumb/${srcOf(item).index}`));
+      card.querySelector('.thumb').prepend(stillImg(item));
     }
   }
   renderTorrentStats(r);

@@ -371,6 +371,8 @@ function renderContinue() {
   if (!list.length) return null;
   for (const e of list) {
     const idx = findIdx(e.key);
+    const url = e.key.slice(e.key.indexOf('|') + 1);
+    const still = !e.logo && (url.startsWith('torrent:') || isLocal(url));
     const now = e.live ? guideNow(idx) : null;
     const pct = e.live ? (now ? progressOf(now) : 0) : e.dur ? (e.pos / e.dur) * 100 : 0;
     const left = e.live ? (now ? now.t : 'Live channel') : e.pos ? clock(e.pos) : 'Not started';
@@ -378,7 +380,8 @@ function renderContinue() {
     cards.push(h('li', { class: 'cw-card', style: artStyle(e.name), role: 'button', tabindex: '0', title: `Play ${e.name}`,
       onclick: () => playEntry(e).catch((err) => toast(err.message)),
       onkeydown: (ev) => { if (ev.key === 'Enter') playEntry(e).catch((err) => toast(err.message)); } },
-      h('div', { class: 'cw-art' }, e.logo ? h('img', { src: e.logo, alt: '', loading: 'lazy', referrerpolicy: 'no-referrer', onerror: (ev) => ev.target.remove() }) : h('span', { class: 'cw-mono' }, initials(e.name))),
+      h('div', { class: 'cw-art' }, e.logo ? h('img', { src: e.logo, alt: '', loading: 'lazy', referrerpolicy: 'no-referrer', onerror: (ev) => ev.target.remove() }) : h('span', { class: 'cw-mono' }, initials(e.name)),
+        still ? h('img', { class: 'still', src: stillUrl(url), alt: '', loading: 'lazy', onerror: (ev) => ev.target.remove() }) : null),
       h('div', { class: 'cw-tags' }, e.live ? h('span', { class: 'live-badge' }, 'Live') : null, h('span', { class: 'tag' }, e.group || e.plName)),
       h('button', { class: 'cw-x', title: 'Remove from Continue watching', 'aria-label': 'Remove', onclick: (ev) => { ev.stopPropagation(); forget(e.key); } }, icon('close')),
       h('div', { class: 'cw-body' },

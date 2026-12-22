@@ -1547,8 +1547,9 @@ function parseTorrentUrl(u) {
 async function handleTorrentStream(req, res, hash, index) {
   const pl = torrentPlaylist(hash);
   if (!pl) return sendJson(res, 404, { error: 'Unknown torrent' });
-  // ffmpeg and ffprobe read through here too; the player itself decides the focus.
-  if (!/^Lavf/i.test(req.headers['user-agent'] || '') || !isWatching()) {
+  // ffmpeg and ffprobe read through here too, and so does the browser to take a
+  // still (?still); the player itself decides the focus.
+  if (!/[?&]still\b/.test(req.url) && (!/^Lavf/i.test(req.headers['user-agent'] || '') || !isWatching())) {
     if (!watching || watching.hash !== hash || watching.index !== index) watching = { hash, index, open: 0 };
     const mark = watching;
     mark.open++;
@@ -1937,6 +1938,29 @@ async function handleApi(req, res, url) {
     return sendJson(res, 200, { app: 'private-tv-player', pid: process.pid, ffmpeg: !!FFMPEG, osdb: !!osdbKey(), osdbFromEnv: !!process.env.OSDB_API_KEY, subLang: settings.subLang || 'en', airplay: airplayStatus() });
   }
 
+  // GET /api/thumb?url=<entry>  -> a still from a video on this computer
+  // PUT the same with a JPEG    -> keeps a still the browser took (for when ffmpeg isn't installed)
+  if (parts[1] === 'thumb') {
+    const entry = url.searchParams.get('url') || '';
+    const item = /^torrent:/i.test(entry) || isLocalPath(entry)
+      ? db.playlists.flatMap((p) => p.items).find((it) => it.url === entry) : null;
+    if (item && req.method === 'PUT') {
+      const chunks = [];
+      let size = 0;
+      for await (const c of req) { size += c.length; if (size > 2e6) break; chunks.push(c); }
+      const jpg = Buffer.concat(chunks);
+      if (size > 2e6 || jpg.subarray(0, 3).toString('hex') !== 'ffd8ff') return sendJson(res, 400, { error: 'Not a small JPEG picture' });
+      fs.mkdirSync(THUMB_DIR, { recursive: true });
+      fs.writeFileSync(thumbFile(entry), jpg);
+      return sendJson(res, 200, { ok: true });
+    }
+    const file = item && req.method === 'GET' && await videoThumb(item).catch(() => null);
+    if (!file) return sendJson(res, 404, { error: 'No picture for this video' });
+    res.setHeader('cache-control', 'max-age=86400');
+    res.setHeader('content-type', 'image/jpeg');
+    return fs.createReadStream(file).pipe(res);
+  }
+
   // GET /api/free-channels
   if (req.method === 'GET' && parts[1] === 'free-channels') {
     const added = new Map(db.playlists.filter((p) => p.source).map((p) => [p.source, p.id]));
@@ -2231,16 +2255,6 @@ async function handleApi(req, res, url) {
       return sendJson(res, 200, pl.subs[entryUrl] || []);
     }
     return sendJson(res, 404, { error: 'Unknown endpoint' });
-  }
-
-  // GET /api/playlists/:id/thumb/:index  -> a still from a video on this computer
-  if (req.method === 'GET' && parts[3] === 'thumb') {
-    const item = pl.items[Number(parts[4])];
-    const file = item && await videoThumb(item).catch(() => null);
-    if (!file) return sendJson(res, 404, { error: 'No picture for this video' });
-    res.setHeader('cache-control', 'max-age=86400');
-    res.setHeader('content-type', 'image/jpeg');
-    return fs.createReadStream(file).pipe(res);
   }
 
   // POST /api/playlists/:id/check  { indices: [..] }  (at most 60 per call)
