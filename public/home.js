@@ -1,6 +1,6 @@
 'use strict';
 // Home dashboard, the top search bar, watch history ("Continue watching")
-// and the TV guide timeline under the player. Runs after app.js and uses its
+// and the three views: home, browse (just the list) and watch (player on top). Runs after app.js and uses its
 // state and functions (state, play, selectPlaylist, keyOf, icon, ...).
 
 // ------------------------------------------------------------------ helpers
@@ -61,14 +61,37 @@ function ago(t) {
 
 // ------------------------------------------------------------------ views
 
+// While something plays, home and browse keep it going in a small player in the corner.
 function currentView() { return document.body.dataset.view || 'home'; }
 
 function setView(view) {
+  if (view === 'watch' && !document.body.dataset.playing) view = 'browse';
+  const changed = currentView() !== view;
   document.body.dataset.view = view;
   $('homeView').hidden = view !== 'home';
   $('navHome').setAttribute('aria-current', view === 'home' ? 'page' : 'false');
+  if (changed) $('layout').scrollTop = 0;
   if (view === 'home') { rememberPosition(true); renderHome(); }
-  updateNowChip();
+}
+
+function setPlaying(title) {
+  if (title) document.body.dataset.playing = '1';
+  else delete document.body.dataset.playing;
+  $('miniOpen').textContent = title || '';
+  setView(title ? 'watch' : currentView());
+  $('layout').scrollTop = 0;
+}
+
+function stopPlaying() {
+  rememberPosition(true);
+  session++;
+  closeEmbed();
+  stopEngine();
+  state.playingKey = null;
+  markPlaying();
+  updateDownloads();
+  setPlaying('');
+  hooks.refresh();
 }
 
 // ------------------------------------------------------------------ watch history
@@ -86,28 +109,39 @@ function saveHistory(list) {
 const finished = (e) => !e.live && e.dur > 0 && e.pos >= e.dur - 30;
 
 hooks.play = (item) => {
-  setView('watch');
+  setPlaying(displayName(item));
   const key = keyOf(item);
   const list = loadHistory();
   const old = list.find((e) => e.key === key);
   const live = isLive(item);
   const entry = {
-    key, pl: srcOf(item).id, name: item.name, logo: item.logo || '', group: item.group || '',
+    key, pl: srcOf(item).id, name: displayName(item), logo: item.logo || '', group: item.group || '',
     plName: item._plName || (state.current && state.current.name) || '', live, t: Date.now(),
     pos: old && !finished(old) ? old.pos : 0, dur: old ? old.dur : 0,
   };
   saveHistory([entry, ...list.filter((e) => e.key !== key)]);
   pendingResume = !live && entry.pos > 15 ? { key, pos: entry.pos } : null;
-  renderGuideStrip();
 };
+hooks.embed = (title) => setPlaying(title);
+hooks.remember = () => rememberPosition(true);
+hooks.view = () => { if (currentView() !== 'home') setView('browse'); };
 
 // Pick up films and episodes where they were left.
 hooks.started = (item) => {
   const r = pendingResume;
   pendingResume = null;
-  if (!r || r.key !== keyOf(item) || !(video.duration > r.pos + 30)) return;
-  video.currentTime = r.pos;
-  toast(`Resumed at ${clock(r.pos)}`);
+  if (!r || r.key !== keyOf(item)) return;
+  const jump = () => { video.currentTime = r.pos; toast(`Resumed at ${clock(r.pos)}`); };
+  if (!(state.attempt && state.attempt.remux)) { if (video.duration > r.pos + 30) jump(); return; }
+  // ffmpeg is still writing this version, so wait until it has reached that point.
+  const mine = session;
+  const until = Date.now() + 90000;
+  const wait = () => {
+    if (mine !== session || Date.now() > until) return;
+    const end = video.seekable.length ? video.seekable.end(video.seekable.length - 1) : 0;
+    if (end > r.pos + 2) jump(); else setTimeout(wait, 400);
+  };
+  wait();
 };
 
 function rememberPosition(force) {
@@ -117,8 +151,9 @@ function rememberPosition(force) {
   const list = loadHistory();
   const e = list.find((x) => x.key === state.playingKey);
   if (!e || e.live) return;
+  if (pendingResume || (e.pos > video.currentTime + 30 && video.currentTime < 5)) return; // not back at the old spot yet
   e.pos = video.currentTime;
-  e.dur = video.duration;
+  e.dur = (state.attempt && state.attempt.remux && state.tracks && state.tracks.duration) || video.duration;
   saveHistory(list);
 }
 video.addEventListener('timeupdate', () => rememberPosition(false));
@@ -169,9 +204,42 @@ function renderHome() {
   if (currentView() !== 'home') return;
   const root = $('homeView');
   root.innerHTML = '';
-  const top = h('div', { class: 'home-top' }, renderHero(), renderCategories());
-  const rows = h('div', { class: 'home-rows' }, renderContinue(), renderOnNow());
-  root.append(top, rows);
+  root.append(...[renderHero(), renderContinue(), renderOnNow(), ...renderLibrary(), renderCategories()].filter(Boolean));
+}
+
+// Films and shows from the Movies and Documentaries tabs, one row per playlist.
+const libraryCache = new Map(); // playlist id -> { at, items }
+function renderLibrary() {
+  const rows = [];
+  for (const pl of state.playlists.filter((p) => (p.section || 'tv') !== 'tv' && p.count).slice(0, 6)) {
+    const slot = h('div', { class: 'home-row' });
+    rows.push(slot);
+    const stamp = `${pl.updatedAt}|${pl.count}`;
+    const draw = (full) => {
+      const cards = full.items.slice(0, 24).map((item, i) => {
+        item._pl = pl.id; item._idx = i;
+        return mediaCard({ item, index: i }, () => openFromHome(pl.id, i));
+      });
+      const row = makeShelf(pl.name, cards, () => selectPlaylist(pl.id).then(() => setView('browse')).catch((err) => toast(err.message)), pl.count);
+      if (full.items.slice(0, 24).filter((it) => it.logo).length > 12 && !pl.archive) row.classList.add('posters');
+      slot.replaceChildren(row);
+    };
+    const hit = libraryCache.get(pl.id);
+    if (hit && hit.stamp === stamp) { draw(hit); continue; }
+    api(`/api/playlists/${pl.id}`).then((full) => {
+      const entry = { stamp, items: full.items.slice(0, 24) };
+      libraryCache.set(pl.id, entry);
+      draw(entry);
+    }).catch(() => slot.remove());
+  }
+  return rows;
+}
+
+async function openFromHome(id, index) {
+  try {
+    await selectPlaylist(id);
+    if (state.current.items[index].series) { setView('browse'); openSeries(index); } else play(index);
+  } catch (err) { toast(err.message); }
 }
 
 function tag(text, cls = '') { return h('span', { class: `tag ${cls}`.trim() }, text); }
@@ -186,8 +254,8 @@ function renderHero() {
         h('p', {}, 'Add an M3U playlist, log in to an Xtream provider, drop video files anywhere on this page, or start with free channels and films.'),
         h('div', { class: 'hero-actions' },
           h('button', { class: 'primary', onclick: () => $('addPlaylistBtn').click() }, icon('plus'), 'Add a playlist'),
-          h('button', { onclick: () => { setSection('tv').then(() => { setView('watch'); openBrowse('free'); }); } }, icon('tv'), 'Free live channels'),
-          h('button', { onclick: () => { setSection('movies').then(() => { setView('watch'); openBrowse('archive'); }); } }, icon('film'), 'Free films'))));
+          h('button', { onclick: () => { setSection('tv').then(() => { setView('browse'); openBrowse('free'); }); } }, icon('tv'), 'Free live channels'),
+          h('button', { onclick: () => { setSection('movies').then(() => { setView('browse'); openBrowse('archive'); }); } }, icon('film'), 'Free films'))));
   }
   const picks = featured();
   if (!picks.length) {
@@ -214,7 +282,7 @@ function renderHero() {
   }
   tags.append(tag(state.current.all ? item._plName : state.current.name, 'soft'));
 
-  const meta = h('div', { class: 'hero-meta' }, logoEl(item, 'h-logo sm'), h('span', {}, item.name));
+  const meta = h('div', { class: 'hero-meta' }, logoEl(item, 'h-logo sm'), h('span', {}, displayName(item)));
   if (now) meta.append(h('span', { class: 'dot-sep' }, `${fmtTime(now.s)}–${fmtTime(now.e)} · ${minsLeft(now)} min left`));
   else if (g.next) meta.append(h('span', { class: 'dot-sep' }, `Next at ${fmtTime(g.next.s)}: ${g.next.t}`));
 
@@ -229,14 +297,14 @@ function renderHero() {
     live ? h('span', { class: 'live-badge hero-live' }, 'Live') : null,
     h('div', { class: 'hero-body' },
       tags,
-      h('h1', {}, now ? now.t : item.name),
+      h('h1', {}, now ? now.t : displayName(item)),
       h('p', {}, desc),
       meta,
       now ? h('div', { class: 'bar hero-bar' }, h('i', { style: `width:${progressOf(now)}%` })) : null,
       h('div', { class: 'hero-actions' },
-        h('button', { class: 'primary', onclick: () => play(idx) }, icon('play'), playing ? 'Back to it' : live ? 'Watch live' : 'Play'),
+        h('button', { class: 'primary', onclick: () => (playing && document.body.dataset.playing ? setView('watch') : play(idx)) }, icon('play'), playing && document.body.dataset.playing ? 'Back to it' : live ? 'Watch live' : 'Play'),
         h('button', { class: fav ? 'on' : '', onclick: () => { toggleFav(item); } }, icon(fav ? 'starFilled' : 'star'), fav ? 'Favourite' : 'Add to favourites'),
-        h('button', { onclick: () => { setView('watch'); markPlaying(); } }, icon('list'), 'Open list'))),
+        h('button', { onclick: () => setView('browse') }, icon('list'), 'Open list'))),
   );
   if (picks.length > 1) {
     hero.append(h('div', { class: 'hero-dots' }, picks.map((_, i) =>
@@ -262,10 +330,10 @@ function renderCategories() {
   const box = h('section', { class: 'cats' });
   const counts = new Map();
   for (const it of (state.current && state.current.items) || []) if (it.group) counts.set(it.group, (counts.get(it.group) || 0) + 1);
-  const groups = [...counts].sort((a, b) => b[1] - a[1]).slice(0, 8);
+  const groups = [...counts].sort((a, b) => b[1] - a[1]).slice(0, 12);
   if (groups.length >= 2) {
     box.append(h('div', { class: 'hd' }, h('h2', {}, 'Categories'),
-      h('button', { class: 'link', onclick: () => { setView('watch'); $('groupFilter').focus(); } }, 'View all')));
+      h('button', { class: 'link', onclick: () => setView('browse') }, 'View all')));
     box.append(h('div', { class: 'cat-grid' }, groups.map(([name, n]) =>
       h('button', { class: 'cat', style: artStyle(name), title: name, onclick: () => openGroup(name) },
         icon(catIcon(name), 'cat-ico'), h('span', { class: 'cat-name' }, name), h('small', {}, String(n))))));
@@ -273,10 +341,10 @@ function renderCategories() {
   }
   // No groups to show: shortcuts to the free sources instead.
   const tiles = [
-    ['Free live channels', 'tv', () => setSection('tv').then(() => { setView('watch'); openBrowse('free'); })],
-    ['Free shows', 'globe', () => setSection('tv').then(() => { setView('watch'); openBrowse('archive'); })],
-    ['Free films', 'film', () => setSection('movies').then(() => { setView('watch'); openBrowse('archive'); })],
-    ['Free documentaries', 'book', () => setSection('docs').then(() => { setView('watch'); openBrowse('archive'); })],
+    ['Free live channels', 'tv', () => setSection('tv').then(() => { setView('browse'); openBrowse('free'); })],
+    ['Free shows', 'globe', () => setSection('tv').then(() => { setView('browse'); openBrowse('archive'); })],
+    ['Free films', 'film', () => setSection('movies').then(() => { setView('browse'); openBrowse('archive'); })],
+    ['Free documentaries', 'book', () => setSection('docs').then(() => { setView('browse'); openBrowse('archive'); })],
     ['Add a playlist', 'plus', () => $('addPlaylistBtn').click()],
     ['Add video files', 'download', () => $('dropInput').click()],
   ];
@@ -294,26 +362,20 @@ function openGroup(name) {
   $('search').value = '';
   hooks.syncSearch();
   applyFilters();
-  setView('watch');
+  setView('browse');
 }
 
 function renderContinue() {
-  const wrap = h('section', { class: 'continue' });
-  const list = loadHistory().filter((e) => !finished(e) && state.playlists.some((p) => p.id === e.pl)).slice(0, 6);
-  wrap.append(h('div', { class: 'hd' }, h('h2', {}, 'Continue watching'),
-    list.length ? h('span', { class: 'muted' }, `${list.length} recent`) : null));
-  const grid = h('div', { class: 'cw-grid' });
-  if (!list.length) {
-    grid.append(h('div', { class: 'cw-empty' }, icon('play'), h('div', {},
-      h('b', {}, 'Nothing here yet'), h('span', {}, 'Channels and films you watch show up here, and films pick up where you left off.'))));
-  }
+  const list = loadHistory().filter((e) => !finished(e) && state.playlists.some((p) => p.id === e.pl)).slice(0, 12);
+  const cards = [];
+  if (!list.length) return null;
   for (const e of list) {
     const idx = findIdx(e.key);
     const now = e.live ? guideNow(idx) : null;
     const pct = e.live ? (now ? progressOf(now) : 0) : e.dur ? (e.pos / e.dur) * 100 : 0;
     const left = e.live ? (now ? now.t : 'Live channel') : e.pos ? clock(e.pos) : 'Not started';
     const right = e.live ? (now ? `${minsLeft(now)} min left` : ago(e.t)) : e.dur ? clock(e.dur) : ago(e.t);
-    grid.append(h('div', { class: 'cw-card', style: artStyle(e.name), role: 'button', tabindex: '0', title: `Play ${e.name}`,
+    cards.push(h('li', { class: 'cw-card', style: artStyle(e.name), role: 'button', tabindex: '0', title: `Play ${e.name}`,
       onclick: () => playEntry(e).catch((err) => toast(err.message)),
       onkeydown: (ev) => { if (ev.key === 'Enter') playEntry(e).catch((err) => toast(err.message)); } },
       h('div', { class: 'cw-art' }, e.logo ? h('img', { src: e.logo, alt: '', loading: 'lazy', referrerpolicy: 'no-referrer', onerror: (ev) => ev.target.remove() }) : h('span', { class: 'cw-mono' }, initials(e.name))),
@@ -324,75 +386,32 @@ function renderContinue() {
         h('div', { class: 'bar' }, h('i', { style: `width:${pct}%` })),
         h('div', { class: 'cw-times' }, h('span', {}, left), h('span', {}, right)))));
   }
-  wrap.append(grid);
-  return wrap;
+  return makeShelf('Continue watching', cards);
 }
 
+// TV channels with what's on now, as cards. Films get their own rows (renderLibrary).
 function renderOnNow() {
-  const box = h('aside', { class: 'onnow-panel' });
   const items = (state.current && state.current.items) || [];
-  const withGuide = Object.keys(state.guide).map(Number).filter((i) => guideNow(i));
+  if (!items.length || listMode() === 'media') return null;
   const favs = items.map((it, i) => (state.favorites.has(keyOf(it)) ? i : -1)).filter((i) => i >= 0);
+  const withGuide = Object.keys(state.guide).map(Number).filter((i) => guideNow(i));
   let picks = [...favs.filter((i) => guideNow(i)), ...withGuide];
   if (!picks.length) picks = [...favs, ...items.map((_, i) => i)];
-  picks = [...new Set(picks)].filter((i) => !items[i].series).slice(0, 8);
-  const title = withGuide.length ? 'On now' : favs.length ? 'Favourites' : state.section === 'tv' ? 'Channels' : 'In this list';
-  box.append(h('div', { class: 'hd' }, h('h2', {}, title),
-    h('button', { class: 'link', onclick: () => setView('watch') }, 'See all')));
-  if (!picks.length) box.append(h('p', { class: 'muted small' }, 'Pick a playlist on the left to see its channels here.'));
-  for (const i of picks) {
+  picks = [...new Set(picks)].slice(0, 24);
+  const cards = picks.map((i) => {
     const it = items[i];
-    const g = state.guide[i];
-    const sub = g && g.now ? g.now.t : it.group || (it._plName || '');
-    const playing = keyOf(it) === state.playingKey;
-    box.append(h('button', { class: `on-row${playing ? ' on' : ''}`, onclick: () => play(i) },
-      logoEl(it, 'h-logo'),
-      h('span', { class: 'on-text' }, h('b', {}, it.name), h('span', {}, sub)),
-      playing ? icon('pulse', 'on-eq') : h('span', { class: 'on-num' }, String(i + 1))));
-  }
-  return box;
+    const now = guideNow(i);
+    return h('li', { class: `now-card${keyOf(it) === state.playingKey ? ' playing' : ''}`, role: 'button', tabindex: '0', onclick: () => play(i),
+      onkeydown: (ev) => { if (ev.key === 'Enter') play(i); } },
+      h('div', { class: 'now-who' }, logoEl(it), h('span', {}, it.name)),
+      h('b', {}, now ? now.t : it.group || 'Live'),
+      now ? h('div', { class: 'bar' }, h('i', { style: `width:${progressOf(now)}%` })) : null,
+      now ? h('small', {}, `${fmtTime(now.s)} – ${fmtTime(now.e)} · ${minsLeft(now)} min left`) : null);
+  });
+  return makeShelf(withGuide.length ? 'On now' : favs.length ? 'Favourites' : 'Channels', cards, () => setView('browse'), items.length);
 }
 
-// ------------------------------------------------------------------ guide timeline (under the player)
-
-const SLOT = 30 * 60000;
-function renderGuideStrip() {
-  const box = $('guideStrip');
-  const idxNow = findIdx(state.playingKey);
-  const order = state.filtered.map((f) => f.index).filter((i) => state.guide[i] && (state.guide[i].now || state.guide[i].next));
-  if (!order.length) { box.hidden = true; return; }
-  let at = Math.max(0, order.indexOf(idxNow));
-  at = Math.max(0, Math.min(at - 1, order.length - 6));
-  const rows = order.slice(at, at + 6);
-  const start = Math.floor((Date.now() - SLOT) / SLOT) * SLOT;
-  const span = 6 * SLOT;
-  const pos = (t) => Math.min(100, Math.max(0, ((t - start) / span) * 100));
-  box.hidden = false;
-  box.innerHTML = '';
-  box.append(h('div', { class: 'hd' }, h('h2', {}, 'TV guide'),
-    h('span', { class: 'muted' }, new Date().toLocaleDateString([], { weekday: 'long', day: 'numeric', month: 'short' }))));
-  const times = h('div', { class: 'gs-times' });
-  for (let k = 0; k < 6; k++) times.append(h('span', {}, fmtTime(start + k * SLOT)));
-  box.append(h('div', { class: 'gs-row gs-head' }, h('span'), times));
-  const body = h('div', { class: 'gs-body' });
-  for (const i of rows) {
-    const it = state.current.items[i];
-    const g = state.guide[i];
-    const track = h('div', { class: 'gs-track' });
-    for (const p of [g.now, g.next].filter(Boolean)) {
-      const l = pos(p.s), r = pos(p.e || p.s + SLOT);
-      if (r - l < 1) continue;
-      const isNow = p === g.now;
-      track.append(h('div', { class: `gs-slot${isNow ? ' now' : ''}${isNow && i === idxNow ? ' sel' : ''}`, style: `left:${l}%;width:calc(${r - l}% - 4px)`, title: p.t },
-        h('b', {}, p.t || 'Untitled'), h('span', {}, `${fmtTime(p.s)}${p.e ? `–${fmtTime(p.e)}` : ''}`)));
-    }
-    body.append(h('button', { class: `gs-row${i === idxNow ? ' playing' : ''}`, onclick: () => play(i) },
-      h('span', { class: 'gs-who' }, logoEl(it, 'h-logo sm'), h('span', {}, it.name)), track));
-  }
-  body.append(h('div', { class: 'gs-nowline', style: `--x:${pos(Date.now())}` }));
-  box.append(body);
-}
-setInterval(() => { renderGuideStrip(); if (currentView() === 'home') renderHome(); }, 60000);
+setInterval(() => { if (listMode() === 'guide' && currentView() !== 'home') rerenderList(); if (currentView() === 'home') renderHome(); }, 60000);
 
 // ------------------------------------------------------------------ top bar
 
@@ -404,7 +423,7 @@ hooks.syncSearch = () => {
   if (document.activeElement !== $('topSearch')) $('topSearch').value = t.value;
 };
 $('topSearch').addEventListener('input', () => {
-  if (currentView() === 'home') setView('watch');
+  if (currentView() !== 'browse') setView('browse');
   if (state.browsing === 'free') closeArchive();
   const t = searchTarget();
   t.value = $('topSearch').value;
@@ -414,21 +433,11 @@ $('topSearch').addEventListener('keydown', (e) => {
   if (e.key === 'Enter' && state.browsing === 'archive') $('archiveSearch').dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter' }));
 });
 
-function updateNowChip() {
-  const chip = $('nowChip');
-  const idx = findIdx(state.playingKey);
-  if (currentView() !== 'home' || idx < 0 || video.paused) { chip.hidden = true; return; }
-  const item = state.current.items[idx];
-  chip.hidden = false;
-  chip.innerHTML = '';
-  chip.append(h('span', { class: 'eq' }, h('i'), h('i'), h('i')), h('span', { class: 'label' }, `Now playing: ${item.name}`));
-}
-$('nowChip').addEventListener('click', () => setView('watch'));
-video.addEventListener('play', updateNowChip);
-video.addEventListener('pause', updateNowChip);
+$('miniOpen').addEventListener('click', () => setView('watch'));
+$('miniClose').append(icon('close'));
+$('miniClose').addEventListener('click', stopPlaying);
 
 hooks.refresh = () => {
-  renderGuideStrip();
   if (currentView() === 'home') renderHome();
 };
 
@@ -436,9 +445,9 @@ hooks.refresh = () => {
 
 $('navHome').prepend(icon('layers'));
 $('navHome').addEventListener('click', () => setView('home'));
-for (const b of document.querySelectorAll('.rail-tabs button')) b.addEventListener('click', () => setView('watch'));
+for (const b of document.querySelectorAll('.rail-tabs button')) b.addEventListener('click', () => setView('browse'));
 for (const id of ['playlistList', 'browseList']) {
-  $(id).addEventListener('click', (e) => { if (e.target.closest('li')) setView('watch'); });
+  $(id).addEventListener('click', (e) => { if (e.target.closest('li')) setView('browse'); });
 }
 
 hooks.syncSearch();

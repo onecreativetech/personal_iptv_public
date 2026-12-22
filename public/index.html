@@ -58,11 +58,78 @@
           </div>
         </div>
     <div class="top-spacer"></div>
-    <button id="nowChip" class="now-chip" hidden></button>
   </header>
 
   <main id="layout" class="layout">
     <section id="homeView" class="home" hidden></section>
+    <section class="panel player">
+      <div class="video-wrap">
+        <video id="video" controls playsinline x-webkit-airplay="allow"></video>
+        <iframe id="embedFrame" class="embed-frame" hidden title="Video player" allow="autoplay; fullscreen; picture-in-picture; encrypted-media" allowfullscreen referrerpolicy="strict-origin-when-cross-origin"></iframe>
+        <div id="overlay" class="overlay">Pick a channel to start watching</div>
+      </div>
+      <div id="miniBar" class="mini-bar">
+        <button id="miniOpen" class="mini-title" title="Back to the full player"></button>
+        <button id="miniClose" class="icon-btn" title="Stop playing" aria-label="Stop playing"></button>
+      </div>
+      <div class="np-card">
+      <div class="now-playing">
+        <img id="npLogo" class="np-logo" alt="" hidden>
+        <div class="np-text">
+          <div id="npTitle" class="np-title">Nothing playing</div>
+          <div id="npMeta" class="muted small"></div>
+        </div>
+        <div class="np-actions">
+          <button id="prevBtn" title="Previous (↑ or PageUp)">⏮</button>
+          <button id="nextBtn" title="Next (↓ or PageDown)">⏭</button>
+          <button id="favBtn" title="Favorite">☆</button>
+          <button id="copyBtn" title="Copy stream URL">⧉</button>
+          <div class="subs-wrap">
+            <button id="subsBtn" title="Audio and subtitles (C)" aria-haspopup="dialog" aria-expanded="false"></button>
+            <div id="subsPanel" class="subs-panel" hidden>
+              <div id="audioBox" hidden>
+                <div class="subs-head">Audio</div>
+                <ul id="audioList" class="subs-list"></ul>
+              </div>
+              <div class="subs-head">Subtitles</div>
+              <ul id="subsList" class="subs-list"></ul>
+              <div class="subs-actions">
+                <button id="subsAddFile" class="ghost"></button>
+                <button id="subsEmbeddedBtn" class="ghost"></button>
+                <button id="subsSearchBtn" class="ghost"></button>
+              </div>
+              <div id="subsEmbedded" class="subs-section" hidden></div>
+              <div id="subsSearch" class="subs-section" hidden>
+                <div class="row">
+                  <input id="osQuery" type="search" placeholder="Title, e.g. The Matrix 1999">
+                  <input id="osLang" type="text" placeholder="en" maxlength="12" class="lang-input" title="Language codes, comma separated (en, es, pt-br)">
+                </div>
+                <button id="osGo" class="primary small-btn">Search</button>
+                <ul id="osResults" class="subs-results"></ul>
+              </div>
+              <div id="subsSettings" class="subs-section subs-settings">
+                <label>OpenSubtitles API key
+                  <input id="osKey" type="password" placeholder="Free key from opensubtitles.com/consumers" autocomplete="off">
+                </label>
+                <label>Preferred language for audio and subtitles
+                  <input id="subLangPref" type="text" placeholder="en, or off" maxlength="5">
+                </label>
+                <button id="subsSaveSettings" class="ghost small-btn">Save</button>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+      <div id="torrentStats" class="torrent-stats" hidden></div>
+      <div id="npGuide" class="np-guide" hidden>
+        <div id="npSource" class="np-guide-source"></div>
+        <div id="npNow"></div>
+        <div id="npStream" class="np-guide-next" hidden></div>
+        <div id="npNext" class="np-guide-next"></div>
+      </div>
+      </div>
+    </section>
+
     <section class="panel channels">
       <div id="archiveView" class="archive-view" hidden>
         <div class="channel-tools">
@@ -100,86 +167,28 @@
       <div id="channelView" class="channel-view">
       <div class="channel-tools">
         <input id="search" type="search" placeholder="Search channels or what's on  ( / )" autocomplete="off">
-        <div class="row">
-          <select id="groupFilter" aria-label="Group"><option value="">All groups</option></select>
-          <button id="favToggle" class="ghost" title="Show favorites only">☆ Favorites</button>
+        <div class="list-title">
+          <h2 id="listTitle"></h2>
+          <div class="counts small"><span id="channelCount"></span><span id="guideStatus"></span><span id="healthStatus"></span></div>
         </div>
-        <div class="row">
-          <button id="checkBtn" class="ghost" title="Test each stream in the list and mark whether it's likely to play">Check streams</button>
-          <button id="playableToggle" class="ghost" title="Hide channels that are offline or can't play in a browser">Playable only</button>
-        </div>
-        <div class="counts small"><span id="channelCount"></span><span id="guideStatus"></span><span id="healthStatus"></span></div>
+        <select id="groupFilter" aria-label="Group"><option value="">All groups</option></select>
+        <button id="favToggle" class="ghost" title="Show favorites only">☆ Favorites</button>
+        <button id="checkBtn" class="ghost" title="Test each stream in the list and mark whether it's likely to play">Check streams</button>
+        <button id="playableToggle" class="ghost" title="Hide channels that are offline or can't play in a browser">Playable only</button>
       </div>
-      <div id="listHead" class="list-head" hidden><span>Channel</span><span>On now</span></div>
+      <div id="groupChips" class="chips" hidden></div>
+      <div id="listHead" class="guide-head" hidden></div>
       <ul id="channelList" class="channel-list"></ul>
       </div>
     </section>
 
-    <section class="panel player">
-      <div class="video-wrap">
-        <video id="video" controls playsinline x-webkit-airplay="allow"></video>
-        <iframe id="embedFrame" class="embed-frame" hidden title="Video player" allow="autoplay; fullscreen; picture-in-picture; encrypted-media" allowfullscreen referrerpolicy="strict-origin-when-cross-origin"></iframe>
-        <div id="overlay" class="overlay">Pick a channel to start watching</div>
-      </div>
-      <div class="now-playing">
-        <img id="npLogo" class="np-logo" alt="" hidden>
-        <div class="np-text">
-          <div id="npTitle" class="np-title">Nothing playing</div>
-          <div id="npMeta" class="muted small"></div>
-        </div>
-        <div class="np-actions">
-          <button id="prevBtn" title="Previous (↑ or PageUp)">⏮</button>
-          <button id="nextBtn" title="Next (↓ or PageDown)">⏭</button>
-          <button id="favBtn" title="Favorite">☆</button>
-          <button id="copyBtn" title="Copy stream URL">⧉</button>
-          <div class="subs-wrap">
-            <button id="subsBtn" title="Subtitles (C)" aria-haspopup="dialog" aria-expanded="false"></button>
-            <div id="subsPanel" class="subs-panel" hidden>
-              <div class="subs-head">Subtitles</div>
-              <ul id="subsList" class="subs-list"></ul>
-              <div class="subs-actions">
-                <button id="subsAddFile" class="ghost"></button>
-                <button id="subsEmbeddedBtn" class="ghost"></button>
-                <button id="subsSearchBtn" class="ghost"></button>
-              </div>
-              <div id="subsEmbedded" class="subs-section" hidden></div>
-              <div id="subsSearch" class="subs-section" hidden>
-                <div class="row">
-                  <input id="osQuery" type="search" placeholder="Title, e.g. The Matrix 1999">
-                  <input id="osLang" type="text" placeholder="en" maxlength="12" class="lang-input" title="Language codes, comma separated (en, es, pt-br)">
-                </div>
-                <button id="osGo" class="primary small-btn">Search</button>
-                <ul id="osResults" class="subs-results"></ul>
-              </div>
-              <div id="subsSettings" class="subs-section subs-settings">
-                <label>OpenSubtitles API key
-                  <input id="osKey" type="password" placeholder="Free key from opensubtitles.com/consumers" autocomplete="off">
-                </label>
-                <label>Preferred language
-                  <input id="subLangPref" type="text" placeholder="en" maxlength="5">
-                </label>
-                <button id="subsSaveSettings" class="ghost small-btn">Save</button>
-              </div>
-            </div>
-          </div>
-        </div>
-      </div>
-      <div id="torrentStats" class="torrent-stats" hidden></div>
-      <div id="npGuide" class="np-guide" hidden>
-        <div id="npSource" class="np-guide-source"></div>
-        <div id="npNow"></div>
-        <div id="npStream" class="np-guide-next" hidden></div>
-        <div id="npNext" class="np-guide-next"></div>
-      </div>
-      <section id="guideStrip" class="guide-strip" hidden></section>
-      <details class="help">
+    <details class="help">
         <summary>Shortcuts, AirPlay and status icons</summary>
         <p><kbd>Space</kbd> play or pause · <kbd>↑</kbd><kbd>↓</kbd> previous or next channel · <kbd>F</kbd> fullscreen · <kbd>M</kbd> mute · <kbd>/</kbd> search · <kbd>P</kbd> show or hide playlists · <kbd>C</kbd> subtitles</p>
         <p id="ffmpegStatus"></p>
         <p class="airplay-row"><label><input type="checkbox" id="airplayToggle"> AirPlay sharing</label> <span id="airplayStatus" class="muted"></span></p>
         <p class="legend" id="legend"></p>
-      </details>
-    </section>
+    </details>
   </main>
   </div>
   </div>

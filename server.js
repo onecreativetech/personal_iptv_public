@@ -26,6 +26,7 @@ const GUIDE_DIR = path.join(DATA_DIR, 'guides'); // cached TV guide data per pla
 const GUIDE_MAX_AGE_MS = 6 * 60 * 60 * 1000;
 const TORRENT_DIR = path.join(DATA_DIR, 'torrents'); // downloaded torrent data + saved .torrent files
 const SUBS_DIR = path.join(DATA_DIR, 'subtitles'); // added subtitle files, stored as WebVTT
+const THUMB_DIR = path.join(DATA_DIR, 'thumbs'); // still frames for downloaded and dropped videos
 const SETTINGS_FILE = path.join(DATA_DIR, 'settings.json');
 const USER_AGENT = process.env.PLAYER_USER_AGENT || 'Mozilla/5.0 (PrivateTVPlayer)';
 
@@ -44,7 +45,7 @@ const MIME = {
   '.ts': 'video/mp2t', '.m2ts': 'video/mp2t', '.flv': 'video/x-flv',
   '.mp3': 'audio/mpeg', '.aac': 'audio/aac', '.m4a': 'audio/mp4', '.ogg': 'audio/ogg',
   '.m3u8': 'application/vnd.apple.mpegurl', '.m3u': 'audio/x-mpegurl',
-  '.vtt': 'text/vtt', '.key': 'application/octet-stream',
+  '.m4s': 'video/iso.segment', '.vtt': 'text/vtt', '.key': 'application/octet-stream',
 };
 
 // ---------------------------------------------------------------- storage
@@ -763,7 +764,9 @@ function nowAndNext(entry) {
     const nextIdx = i >= 0 ? i + 1 : list.findIndex((p) => p.s > now);
     const cur = i >= 0 ? list[i] : null;
     const nxt = nextIdx >= 0 ? list[nextIdx] : null;
-    if (cur || nxt) out[index] = { now: cur, next: nxt };
+    // Everything the guide grid can show: from an hour ago to eight hours ahead.
+    const shown = list.filter((p) => p.e > now - 3600e3 && p.s < now + 8 * 3600e3).map(({ s, e, t }) => ({ s, e, t }));
+    if (cur || nxt) out[index] = { now: cur, next: nxt, list: shown };
   }
   return out;
 }
@@ -801,7 +804,7 @@ function isPlaylistUrl(u) {
   return db.playlists.some((pl) => pl.items.some((it) => it.url === u));
 }
 
-function handleTranscode(req, res, url) {
+async function handleTranscode(req, res, url) {
   if (!FFMPEG) return sendJson(res, 501, { error: 'ffmpeg is not installed' });
   const target = url.searchParams.get('url') || '';
   // Only convert entries of saved playlists, so this can't be used to read arbitrary files.
@@ -809,6 +812,12 @@ function handleTranscode(req, res, url) {
   // Local files and torrent files are read at playback speed (-re) like a live feed.
   const local = isLocalPath(target) || !!parseTorrentUrl(target);
   if (!local && !/^(https?|rtmps?|rtsp|udp|rtp|mms|srt):/i.test(target)) return sendJson(res, 400, { error: 'Unsupported link type' });
+
+  // Files with several audio tracks use the preferred language. Live streams aren't
+  // probed: many providers allow only one connection at a time.
+  let audio = 0;
+  if (local) audio = url.searchParams.has('audio') ? Number(url.searchParams.get('audio')) || 0 : preferredAudio((await probeTracks(target)).audio);
+  if (res.destroyed) return; // stopped while we were looking
 
   // Keep the machine responsive: stop the oldest conversion if too many run.
   while (activeTranscodes.size >= MAX_TRANSCODES) {
@@ -825,7 +834,7 @@ function handleTranscode(req, res, url) {
     if (/^rtsp:/i.test(target)) args.push('-rtsp_transport', 'tcp');
     args.push('-i', target);
   }
-  args.push('-map', '0:v:0?', '-map', '0:a:0?');
+  args.push('-map', '0:v:0?', '-map', `0:a:${audio}?`);
   if (copyVideo) args.push('-c:v', 'copy');
   else args.push('-c:v', 'libx264', '-preset', 'veryfast', '-tune', 'zerolatency', '-pix_fmt', 'yuv420p', '-vf', 'scale=-2:min(ih\\,1080)', '-g', '50');
   args.push('-c:a', 'aac', '-b:a', '160k', '-ac', '2', '-f', 'mpegts', 'pipe:1');
@@ -1007,14 +1016,38 @@ function toVtt(text, name = '') {
   return srtToVtt(t);
 }
 
+// Two-letter code for the ways files name a language: "eng", "English", "pt-BR".
+const LANG_CODES = {
+  eng: 'en', english: 'en', spa: 'es', spanish: 'es', espanol: 'es', por: 'pt', portuguese: 'pt', brazilian: 'pt',
+  fre: 'fr', fra: 'fr', french: 'fr', ger: 'de', deu: 'de', german: 'de', ita: 'it', italian: 'it', dut: 'nl', nld: 'nl', dutch: 'nl',
+  jpn: 'ja', japanese: 'ja', kor: 'ko', korean: 'ko', chi: 'zh', zho: 'zh', chinese: 'zh', rus: 'ru', russian: 'ru',
+  ara: 'ar', arabic: 'ar', hin: 'hi', hindi: 'hi', pol: 'pl', polish: 'pl', swe: 'sv', swedish: 'sv', tur: 'tr', turkish: 'tr',
+};
+function langCode(v) {
+  const s = String(v || '').trim().toLowerCase().split(/[-_ (]/)[0];
+  return s === 'und' ? '' : LANG_CODES[s] || s;
+}
+const preferredLang = () => (settings.subLang && settings.subLang !== 'off' ? langCode(settings.subLang) : 'en');
+
 function guessLang(name) {
-  const m = /[._ -]([a-z]{2,3})(?:[._ -](?:forced|sdh|hi|cc))?\.(srt|vtt|ass|ssa)$/i.exec(name);
-  return m ? m[1].toLowerCase() : '';
+  const base = name.replace(SUB_EXT, '');
+  const word = base.toLowerCase().split(/[^a-z]+/).filter((w) => w && !/^(forced|sdh|hi|cc)$/.test(w)).pop() || '';
+  if (word.length > 3 && LANG_CODES[word]) return LANG_CODES[word];
+  const m = /(?:^|[._ -])([a-z]{2,3})(?:[._ -](?:forced|sdh|hi|cc))?$/i.exec(base);
+  return m && (LANG_CODES[m[1].toLowerCase()] || Object.values(LANG_CODES).includes(m[1].toLowerCase())) ? langCode(m[1]) : '';
+}
+
+// Subtitle files often don't say their language. English is easy to recognise.
+function looksEnglish(vtt) {
+  const words = vtt.slice(0, 40000).toLowerCase().match(/[a-z']+/g) || [];
+  const common = words.filter((w) => /^(the|you|and|that|what|is|this|have|it's|don't)$/.test(w)).length;
+  return words.length > 20 && common / words.length > 0.08;
 }
 
 function addSubtitle(pl, url, { vtt, label, lang, source }) {
   fs.mkdirSync(SUBS_DIR, { recursive: true });
   const id = crypto.randomUUID();
+  if (!lang && looksEnglish(vtt)) lang = 'en';
   fs.writeFileSync(path.join(SUBS_DIR, `${id}.vtt`), vtt);
   pl.subs ||= {};
   (pl.subs[url] ||= []).push({ id, label: label || lang || 'Subtitles', lang: lang || '', source: source || 'file' });
@@ -1036,31 +1069,50 @@ const TEXT_SUB_CODECS = new Set(['subrip', 'srt', 'ass', 'ssa', 'webvtt', 'mov_t
 
 function ffInput(target) {
   const tor = parseTorrentUrl(target);
-  if (tor) return `http://127.0.0.1:${PORT}/torrent/${tor.hash}/${tor.index}`;
+  if (tor) {
+    const pl = torrentPlaylist(tor.hash);
+    const item = pl && pl.items.find((it) => it.url === target);
+    return (item && finishedTorrentFile(item)) || `http://127.0.0.1:${PORT}/torrent/${tor.hash}/${tor.index}`;
+  }
   return isLocalPath(target) ? localPathOf(target) : target;
 }
 
-function listEmbeddedSubs(target) {
-  return new Promise((resolve) => {
-    if (!FFPROBE) return resolve({ available: false, tracks: [] });
-    const p = spawn(FFPROBE, ['-v', 'error', '-select_streams', 's', '-show_entries', 'stream=index,codec_name:stream_tags=language,title', '-of', 'json', ffInput(target)], { stdio: ['ignore', 'pipe', 'ignore'] });
+// Audio and subtitle tracks inside a file. Answers are kept, because the player
+// asks again each time the file is played.
+const trackCache = new Map();
+function probeTracks(target) {
+  if (trackCache.has(target)) return trackCache.get(target);
+  const job = new Promise((resolve) => {
+    const none = { available: false, audio: [], tracks: [], duration: 0 };
+    if (!FFPROBE) return resolve(none);
+    const p = spawn(FFPROBE, ['-v', 'error', '-show_entries', 'format=duration:stream=index,codec_type,codec_name:stream_tags=language,title', '-of', 'json', ffInput(target)], { stdio: ['ignore', 'pipe', 'ignore'] });
     let out = '';
-    const timer = setTimeout(() => p.kill('SIGKILL'), 15000);
+    const timer = setTimeout(() => p.kill('SIGKILL'), 30000);
     p.stdout.on('data', (d) => { out += d; });
-    p.on('error', () => resolve({ available: false, tracks: [] }));
+    p.on('error', () => { clearTimeout(timer); resolve(none); });
     p.on('close', () => {
       clearTimeout(timer);
-      let streams = [];
-      try { streams = JSON.parse(out).streams || []; } catch { /* no tracks */ }
+      let data = {};
+      try { data = JSON.parse(out); } catch { /* unreadable, or not enough downloaded yet */ }
+      const streams = data.streams || [];
+      const list = (type) => streams.filter((st) => st.codec_type === type).map((st, n) => ({
+        n, codec: st.codec_name || '', lang: langCode(st.tags && st.tags.language), title: (st.tags && st.tags.title) || '',
+      }));
       resolve({
-        available: true,
-        tracks: streams.map((st, n) => ({
-          n, codec: st.codec_name, text: TEXT_SUB_CODECS.has(st.codec_name),
-          lang: (st.tags && st.tags.language) || '', title: (st.tags && st.tags.title) || '',
-        })),
+        available: streams.length > 0, duration: Number(data.format && data.format.duration) || 0,
+        audio: list('audio'), tracks: list('subtitle').map((t) => ({ ...t, text: TEXT_SUB_CODECS.has(t.codec) })),
       });
     });
   });
+  trackCache.set(target, job);
+  job.then((r) => { if (!r.available) trackCache.delete(target); });
+  return job;
+}
+
+// Which audio track to play: the preferred language, leaving commentaries for last.
+function preferredAudio(audio) {
+  const mine = audio.filter((a) => a.lang === preferredLang());
+  return (mine.find((a) => !/comment/i.test(a.title)) || mine[0] || { n: 0 }).n;
 }
 
 function extractEmbeddedSub(target, n) {
@@ -1142,13 +1194,109 @@ async function osdbDownload(fileId) {
   return { text: decodeText(Buffer.from(await res.arrayBuffer())), name: data.file_name || 'subtitles.srt', remaining: data.remaining };
 }
 
+// ---------------------------------------------------------------- stills
+// Videos on this computer (dropped, local, or a finished torrent file) have no
+// artwork, so the movie grid shows a frame from a few minutes in.
+
+const thumbFile = (url) => path.join(THUMB_DIR, `${crypto.createHash('sha1').update(url).digest('hex')}.jpg`);
+let thumbQueue = Promise.resolve(); // one at a time
+
+async function videoThumb(item) {
+  const out = thumbFile(item.url);
+  if (fs.existsSync(out)) return out;
+  if (!FFMPEG) return null;
+  const input = isLocalPath(item.url) ? localPathOf(item.url) : finishedTorrentFile(item);
+  if (!input || !fs.existsSync(input)) return null;
+  const job = thumbQueue.then(async () => {
+    if (fs.existsSync(out)) return out;
+    fs.mkdirSync(THUMB_DIR, { recursive: true });
+    const { duration } = await probeTracks(isLocalPath(item.url) ? item.url : input);
+    await new Promise((resolve) => {
+      const p = spawn(FFMPEG, ['-hide_banner', '-loglevel', 'error', '-nostdin', '-y', '-ss', String(Math.min(duration * 0.2, 600)), '-i', input,
+        '-frames:v', '1', '-vf', 'scale=640:-2', '-q:v', '4', out], { stdio: 'ignore' });
+      const timer = setTimeout(() => p.kill('SIGKILL'), 20000);
+      p.on('error', resolve);
+      p.on('close', () => { clearTimeout(timer); resolve(); });
+    });
+    return fs.existsSync(out) ? out : null;
+  });
+  thumbQueue = job.catch(() => null);
+  return job;
+}
+
+// ---------------------------------------------------------------- choosing an audio track
+// Browsers play a file's first audio track and offer no way to pick another, and
+// most can't decode Dolby or DTS. For those files ffmpeg copies the picture as it
+// is, takes the wanted audio track, and writes HLS, which keeps seeking working.
+
+const REMUX_DIR = path.join(DATA_DIR, 'remux');
+let remuxJob = null; // { key, dir, ff, err, at }
+
+function stopRemux() {
+  if (!remuxJob) return;
+  if (remuxJob.ff.exitCode === null) remuxJob.ff.kill('SIGKILL');
+  fs.rm(remuxJob.dir, { recursive: true, force: true }, () => {});
+  remuxJob = null;
+}
+setInterval(() => { if (remuxJob && Date.now() - remuxJob.at > 30 * 60 * 1000) stopRemux(); }, 5 * 60 * 1000).unref();
+
+// /remux?url=<entry>&audio=<n>  -> the playlist;  /remux/<key>/<file>  -> its segments
+async function handleRemux(req, res, url, prefix) {
+  const m = /^\/remux\/([0-9a-f]{16})\/([\w.-]+)$/.exec(url.pathname);
+  if (m) {
+    if (!remuxJob || remuxJob.key !== m[1]) { res.writeHead(404); return res.end(); }
+    remuxJob.at = Date.now();
+    res.setHeader('cache-control', 'no-store');
+    return serveFile(req, res, path.join(remuxJob.dir, m[2]));
+  }
+  const target = url.searchParams.get('url') || '';
+  const audio = Number(url.searchParams.get('audio')) || 0;
+  if (!FFMPEG) return sendJson(res, 501, { error: 'ffmpeg is not installed' });
+  if (!isPlaylistUrl(target) || !(isLocalPath(target) || parseTorrentUrl(target))) return sendJson(res, 403, { error: 'That video is not in any saved playlist.' });
+  const key = crypto.createHash('sha1').update(`${target}|${audio}`).digest('hex').slice(0, 16);
+  if (!remuxJob || remuxJob.key !== key || remuxJob.ff.exitCode > 0) {
+    const track = (await probeTracks(target)).audio[audio];
+    stopRemux();
+    const dir = path.join(REMUX_DIR, `${key}-${Date.now().toString(36)}`);
+    fs.mkdirSync(dir, { recursive: true });
+    const ff = spawn(FFMPEG, ['-hide_banner', '-loglevel', 'error', '-nostdin', '-i', ffInput(target),
+      '-map', '0:v:0', '-map', `0:a:${audio}`, '-c:v', 'copy',
+      ...(track && track.codec === 'aac' ? ['-c:a', 'copy'] : ['-c:a', 'aac', '-b:a', '192k', '-ac', '2']),
+      '-f', 'hls', '-hls_time', '6', '-hls_playlist_type', 'event', '-hls_segment_type', 'fmp4', '-hls_fmp4_init_filename', 'init.mp4',
+      '-hls_segment_filename', path.join(dir, 's_%05d.m4s'), path.join(dir, 'index.m3u8')], { stdio: ['ignore', 'ignore', 'pipe'] });
+    remuxJob = { key, dir, ff, err: '', at: Date.now() };
+    const job = remuxJob;
+    ff.on('error', (err) => { job.err = err.message; });
+    ff.stderr.on('data', (d) => { job.err = (job.err + d).slice(-1000); });
+  }
+  const job = remuxJob;
+  job.at = Date.now();
+  const list = path.join(job.dir, 'index.m3u8');
+  for (let i = 0; i < 240 && !fs.existsSync(list); i++) {
+    if (job.ff.exitCode !== null || job !== remuxJob) break;
+    await new Promise((r) => setTimeout(r, 250));
+  }
+  if (!fs.existsSync(list)) return sendJson(res, 502, { error: job.err.trim().split('\n').pop() || 'ffmpeg could not switch the audio track' });
+  // Copying is quick, so give ffmpeg a moment to finish: a complete list can be seeked right away.
+  for (let i = 0; i < 12 && job.ff.exitCode === null; i++) await new Promise((r) => setTimeout(r, 125));
+  const file = (n) => `${prefix}/remux/${key}/${n}`;
+  const text = fs.readFileSync(list, 'utf8').replace(/URI="([^"]+)"/g, (_, u) => `URI="${file(path.basename(u))}"`)
+    .split('\n').map((l) => (l && !l.startsWith('#') ? file(path.basename(l)) : l)).join('\n');
+  res.writeHead(200, { 'content-type': MIME['.m3u8'], 'cache-control': 'no-store' });
+  res.end(text);
+}
+
 // ---------------------------------------------------------------- torrents
 // Built on WebTorrent (installed with `npm install`). A torrent becomes a
 // playlist whose entries are its video/audio files, with URLs like
-// "torrent:<infoHash>/<fileIndex>". Files stream while they download: the
-// pieces needed for the current position are fetched first, so seeking works.
-// Torrents that nobody has watched for 10 minutes are paused (their data stays
-// in data/torrents) and resume when played again.
+// "torrent:<infoHash>/<fileIndex>". Every file downloads as soon as the torrent
+// is added, in this order:
+//   1. the spot being watched (so playback and seeking don't wait),
+//   2. the rest of the file being watched, or the first file of the open torrent,
+//   3. the files after it in the list, then everything else.
+// While something being watched is still downloading, other torrents wait.
+// Unfinished downloads resume when the player starts. Finished torrents that
+// nobody has watched for 10 minutes are closed, which stops sharing them.
 
 const MEDIA_EXT = /\.(mp4|m4v|mkv|webm|mov|avi|ts|m2ts|mts|flv|wmv|mpg|mpeg|vob|ogv|mp3|m4a|aac|flac|ogg|opus|wav)$/i;
 const SUB_EXT = /\.(srt|vtt|ass|ssa)$/i;
@@ -1189,13 +1337,13 @@ async function openTorrent(torrentId, { timeoutMs = 90000 } = {}) {
     }, timeoutMs);
     const done = () => {
       clearTimeout(timer);
-      // Download nothing by default; streaming asks for the pieces it needs.
-      try { t.deselect(0, t.pieces.length - 1, false); } catch { /* older API */ }
       if (t.torrentFile) {
         fs.mkdirSync(TORRENT_DIR, { recursive: true });
         fs.writeFile(torrentFileSaved(t.infoHash), Buffer.from(t.torrentFile), () => {});
       }
+      torrentUse.set(t.infoHash, Date.now());
       resolve(t);
+      setImmediate(planDownloads);
     };
     if (t.ready) done();
     else t.once('ready', done);
@@ -1222,7 +1370,7 @@ function torrentItems(t) {
       return {
         name: f.name.replace(/\.[^.]+$/, ''),
         logo: '', group: parts.length > 2 ? parts[parts.length - 2] : '', tvgId: '', duration: -1,
-        url: `torrent:${t.infoHash}/${i}`, size: f.length, fileName: f.name,
+        url: `torrent:${t.infoHash}/${i}`, size: f.length, fileName: f.name, path: f.path,
       };
     });
 }
@@ -1242,20 +1390,124 @@ async function addTorrentPlaylist(torrentId, name) {
     epgUrl: '', items, addedAt: now, updatedAt: now,
   };
   db.playlists.push(pl);
-  // Subtitle files that come with the torrent are attached to the matching video.
-  const subFiles = t.files.map((f, i) => ({ f, i })).filter(({ f }) => SUB_EXT.test(f.name) && f.length < 5e6);
-  for (const { f } of subFiles) {
-    const base = f.name.replace(/(\.[a-z]{2,3})?\.(srt|vtt|ass|ssa)$/i, '').toLowerCase();
-    const target = items.find((it) => it.name.toLowerCase() === base) || (items.length === 1 ? items[0] : null);
-    if (!target) continue;
-    try {
-      f.select();
-      const buf = Buffer.from(await Promise.race([f.arrayBuffer(), new Promise((_, rej) => setTimeout(() => rej(new Error('timeout')), 30000))]));
-      addSubtitle(pl, target.url, { vtt: toVtt(decodeText(buf), f.name), lang: guessLang(f.name), label: f.name.replace(SUB_EXT, ''), source: 'file' });
-    } catch { /* skip slow or broken subtitle files */ }
-  }
   saveDb(db);
+  attachTorrentSubs(pl, t).catch((err) => console.error('torrent subtitles:', err.message));
   return { pl, existed: false };
+}
+
+// Subtitle files that come with the torrent are attached to the matching video:
+// "Film.en.srt" next to it, "Subs/English.srt", or "Subs/<episode>/2_English.srt".
+async function attachTorrentSubs(pl, t) {
+  const done = new Set(pl.torrent.subsAdded || []);
+  for (const [i, f] of t.files.entries()) {
+    if (done.has(i) || !SUB_EXT.test(f.name) || f.length > 5e6) continue;
+    const folders = f.path.toLowerCase().split(/[\\/]/).slice(0, -1);
+    const base = f.name.replace(SUB_EXT, '').toLowerCase();
+    const target = pl.items.length === 1 ? pl.items[0]
+      : pl.items.find((it) => { const n = it.name.toLowerCase(); return base === n || base.startsWith(`${n}.`) || folders.includes(n); });
+    if (!target) continue;
+    const buf = Buffer.from(await f.arrayBuffer());
+    if (!db.playlists.includes(pl)) return;
+    const vtt = toVtt(decodeText(buf), f.name);
+    if (/-->/.test(vtt)) addSubtitle(pl, target.url, { vtt, lang: guessLang(f.name), label: f.name.replace(SUB_EXT, ''), source: 'file' });
+    done.add(i);
+    pl.torrent.subsAdded = [...done];
+    saveDb(db);
+  }
+}
+
+// ---- download order
+
+let watching = null;   // { hash, index, open } the torrent file being played, and how many requests are reading it
+let watchedAt = 0;
+let opened = '';       // infoHash of the torrent open in the list
+const torrentPlans = new Map(); // infoHash -> the order last given to WebTorrent
+const torrentNotes = new Map(); // infoHash -> why it isn't downloading
+
+const torrentPlaylist = (hash) => db.playlists.find((p) => p.torrent && p.torrent.infoHash === hash);
+const isWatching = () => !!watching && (watching.open > 0 || Date.now() - watchedAt < 60000);
+
+// First unfinished file to fetch: the one in focus, then those after it, then the ones before.
+function nextTorrentFile(t, focus) {
+  const pl = torrentPlaylist(t.infoHash);
+  const order = pl ? pl.items.map((it) => parseTorrentUrl(it.url)).filter(Boolean).map((x) => x.index) : [];
+  const at = Math.max(0, order.indexOf(focus));
+  return [...order.slice(at), ...order.slice(0, at)].find((i) => t.files[i] && t.files[i].progress < 1) ?? -1;
+}
+
+function planDownloads() {
+  if (!torrentClient) return;
+  const open = torrentClient.torrents.filter((t) => t.ready && !t.destroyed && torrentPlaylist(t.infoHash));
+  const watched = isWatching() ? open.find((t) => t.infoHash === watching.hash) : null;
+  const watchedFile = watched && watched.files[watching.index];
+  // Others wait only while the watched file is really arriving, so a file with no peers can't block them.
+  const exclusive = watchedFile && watchedFile.progress < 1 && watched.downloadSpeed > 0 ? watched
+    : !watchedFile || watchedFile.progress === 1 ? open.find((t) => t.infoHash === opened && t.progress < 1 && t.downloadSpeed > 0) : null;
+  for (const t of open) {
+    const pl = torrentPlaylist(t.infoHash);
+    const last = t.pieces.length - 1;
+    if (t.progress === 1) {
+      torrentPlans.delete(t.infoHash);
+      torrentNotes.delete(t.infoHash);
+      if (!pl.torrent.done) { pl.torrent.done = true; saveDb(db); }
+      continue;
+    }
+    let plan;
+    const waiting = !!exclusive && exclusive !== t;
+    const room = freeSpace();
+    if (room !== null && t.length - t.downloaded > room - 512 * 1024 * 1024) {
+      plan = 'full';
+      torrentNotes.set(t.infoHash, 'Not enough disk space');
+    } else if (waiting) {
+      plan = 'wait';
+      torrentNotes.set(t.infoHash, 'Waiting');
+    } else {
+      plan = String(nextTorrentFile(t, t === watched ? watching.index : -1));
+      torrentNotes.delete(t.infoHash);
+    }
+    if (torrentPlans.get(t.infoHash) === plan) continue;
+    torrentPlans.set(t.infoHash, plan);
+    t.deselect(0, last);
+    if (plan === 'full' || plan === 'wait') continue;
+    // WebTorrent gives the piece range being streamed priority 1. The file in
+    // focus gets 0 and the rest -1. It joins ranges that touch, so one piece is
+    // left out on each side; the next plan picks those up.
+    const f = t.files[Number(plan)];
+    if (!f) { t.select(0, last, 0); continue; }
+    const from = Math.floor(f.offset / t.pieceLength);
+    const to = Math.floor((f.offset + f.length - 1) / t.pieceLength);
+    if (to + 2 <= last) t.select(to + 2, last, -1);
+    if (from - 2 >= 0) t.select(0, from - 2, -1);
+    t.select(from, to, 0);
+  }
+}
+setInterval(planDownloads, 2000).unref();
+
+function freeSpace() {
+  try { const d = fs.statfsSync(fs.existsSync(TORRENT_DIR) ? TORRENT_DIR : ROOT); return d.bavail * d.bsize; } catch { return null; }
+}
+
+// Carry on with unfinished downloads from last time.
+async function resumeTorrents() {
+  for (const pl of db.playlists.filter((p) => p.torrent && !p.torrent.done)) {
+    torrentByHash(pl.torrent.infoHash).then((t) => {
+      // Playlists saved by older versions don't know where their files are on disk.
+      for (const it of pl.items) { const x = parseTorrentUrl(it.url); if (x && t.files[x.index]) it.path = t.files[x.index].path; }
+      saveDb(db);
+      return attachTorrentSubs(pl, t);
+    }).catch((err) => console.error(`torrent (${pl.name}): ${err.message}`));
+  }
+}
+
+// Where a torrent file is on disk, once all of it is there.
+function finishedTorrentFile(item) {
+  const x = parseTorrentUrl(item.url);
+  const pl = x && torrentPlaylist(x.hash);
+  if (!pl || !item.path) return null;
+  const t = torrentClient && torrentClient.torrents.find((o) => o.infoHash === x.hash);
+  const ready = pl.torrent.done || (t && t.ready && t.files[x.index] && t.files[x.index].progress === 1);
+  const file = path.join(TORRENT_DIR, item.path);
+  return ready && file.startsWith(TORRENT_DIR + path.sep) && fs.existsSync(file) ? file : null;
 }
 
 function parseTorrentUrl(u) {
@@ -1264,13 +1516,25 @@ function parseTorrentUrl(u) {
 }
 
 async function handleTorrentStream(req, res, hash, index) {
-  if (!db.playlists.some((p) => p.torrent && p.torrent.infoHash === hash)) return sendJson(res, 404, { error: 'Unknown torrent' });
+  const pl = torrentPlaylist(hash);
+  if (!pl) return sendJson(res, 404, { error: 'Unknown torrent' });
+  // ffmpeg and ffprobe read through here too; the player itself decides the focus.
+  if (!/^Lavf/i.test(req.headers['user-agent'] || '') || !isWatching()) {
+    if (!watching || watching.hash !== hash || watching.index !== index) watching = { hash, index, open: 0 };
+    const mark = watching;
+    mark.open++;
+    watchedAt = Date.now();
+    res.on('close', () => { mark.open--; watchedAt = Date.now(); });
+    planDownloads();
+  }
+  // A finished file plays straight from disk.
+  const item = pl.items.find((it) => it.url.toLowerCase() === `torrent:${hash}/${index}`);
+  const onDisk = item && finishedTorrentFile(item);
+  if (onDisk) return serveFile(req, res, onDisk);
   const t = await torrentByHash(hash);
   const file = t.files[index];
   if (!file) return sendJson(res, 404, { error: 'File not found in torrent' });
   torrentUse.set(hash, Date.now());
-  // Stream, don't download: only the part being watched is fetched (plus a short
-  // read-ahead), so nothing else of the file is downloaded in the background.
   const size = file.length;
   const type = MIME[path.extname(file.name).toLowerCase()] || 'application/octet-stream';
   let start = 0;
@@ -1317,12 +1581,13 @@ async function handleTorrentStream(req, res, hash, index) {
 
 function torrentStats() {
   const out = {};
+  for (const pl of db.playlists) if (pl.torrent && pl.torrent.done) out[pl.torrent.infoHash] = { ready: true, done: true, peers: 0, down: 0, up: 0, progress: 1, files: [] };
   if (!torrentClient) return out;
   for (const t of torrentClient.torrents) {
     out[t.infoHash] = {
-      ready: t.ready, peers: t.numPeers, down: Math.round(t.downloadSpeed), up: Math.round(t.uploadSpeed),
-      progress: t.progress, downloaded: t.downloaded,
-      files: t.ready ? t.files.map((f) => Math.round(f.progress * 1000) / 1000) : [],
+      ready: t.ready, done: t.ready && t.progress === 1, peers: t.numPeers, down: Math.round(t.downloadSpeed), up: Math.round(t.uploadSpeed),
+      progress: t.ready ? t.progress : 0, downloaded: t.downloaded, note: torrentNotes.get(t.infoHash) || '',
+      files: t.ready ? t.files.map((f) => Math.floor(f.progress * 1000) / 1000) : [],
     };
   }
   return out;
@@ -1334,17 +1599,20 @@ async function removeTorrent(hash, { deleteData = false } = {}) {
     if (t) await new Promise((resolve) => torrentClient.remove(t, { destroyStore: deleteData }, () => resolve()));
   }
   torrentUse.delete(hash);
+  torrentPlans.delete(hash);
+  torrentNotes.delete(hash);
   if (deleteData) {
     fs.rm(torrentFileSaved(hash), { force: true }, () => {});
   }
 }
 
-// Pause torrents nobody is watching (keeps their data on disk).
+// Close finished torrents nobody is watching (keeps their data on disk).
 setInterval(() => {
   if (!torrentClient) return;
   for (const t of torrentClient.torrents) {
-    const last = torrentUse.get(t.infoHash) || 0;
-    if (Date.now() - last > TORRENT_IDLE_MS) removeTorrent(t.infoHash).catch(() => {});
+    if (!torrentUse.has(t.infoHash)) torrentUse.set(t.infoHash, Date.now());
+    if (torrentPlaylist(t.infoHash) && !(t.ready && t.progress === 1)) continue; // still downloading
+    if (Date.now() - torrentUse.get(t.infoHash) > TORRENT_IDLE_MS) removeTorrent(t.infoHash).catch(() => {});
   }
 }, 60000).unref();
 
@@ -1637,7 +1905,7 @@ async function handleApi(req, res, url) {
 
   // GET /api/status
   if (req.method === 'GET' && parts[1] === 'status') {
-    return sendJson(res, 200, { app: 'private-tv-player', pid: process.pid, ffmpeg: !!FFMPEG, osdb: !!osdbKey(), osdbFromEnv: !!process.env.OSDB_API_KEY, subLang: settings.subLang || '', airplay: airplayStatus() });
+    return sendJson(res, 200, { app: 'private-tv-player', pid: process.pid, ffmpeg: !!FFMPEG, osdb: !!osdbKey(), osdbFromEnv: !!process.env.OSDB_API_KEY, subLang: settings.subLang || 'en', airplay: airplayStatus() });
   }
 
   // GET /api/free-channels
@@ -1687,6 +1955,13 @@ async function handleApi(req, res, url) {
     }
   }
 
+  // POST /api/torrents/open  { hash }  -> the torrent now open in the list goes first
+  if (req.method === 'POST' && parts[1] === 'torrents' && parts[2] === 'open') {
+    opened = String(JSON.parse((await readBody(req)) || '{}').hash || '');
+    planDownloads();
+    return sendJson(res, 200, { ok: true });
+  }
+
   // POST /api/torrents  { magnet, name? }  or raw .torrent body with X-Filename header
   if (req.method === 'POST' && parts[1] === 'torrents') {
     let torrentId;
@@ -1723,7 +1998,7 @@ async function handleApi(req, res, url) {
       if (body.airplay) await new Promise((r) => setTimeout(r, 150)); // let the listener report a port clash
     }
     saveSettings(settings);
-    return sendJson(res, 200, { ok: true, osdb: !!osdbKey(), youtubeKey: !!youtubeKey(), subLang: settings.subLang || '', airplay: airplayStatus() });
+    return sendJson(res, 200, { ok: true, osdb: !!osdbKey(), youtubeKey: !!youtubeKey(), subLang: settings.subLang || 'en', airplay: airplayStatus() });
   }
 
   // GET /api/opensubtitles/search?query=&languages=&playlist=&url=
@@ -1731,7 +2006,7 @@ async function handleApi(req, res, url) {
     const u = url.searchParams.get('url') || '';
     const results = await osdbSearch({
       query: url.searchParams.get('query') || '',
-      languages: url.searchParams.get('languages') || settings.subLang || '',
+      languages: url.searchParams.get('languages') || preferredLang(),
       url: isPlaylistUrl(u) ? u : '',
     });
     return sendJson(res, 200, results);
@@ -1848,6 +2123,7 @@ async function handleApi(req, res, url) {
       const dir = path.join(TORRENT_DIR, path.basename(pl.torrent.dirName || ''));
       if (pl.torrent.dirName && dir.startsWith(TORRENT_DIR + path.sep)) fs.rm(dir, { recursive: true, force: true }, () => {});
     }
+    for (const it of pl.items) { fs.rm(thumbFile(it.url), { force: true }, () => {}); trackCache.delete(it.url); }
     cleanupMedia();
     cleanupSubs();
     dropGuide(pl.id);
@@ -1886,8 +2162,9 @@ async function handleApi(req, res, url) {
     pl.subs ||= {};
     // GET: added subtitles plus embedded tracks (ffprobe)
     if (req.method === 'GET' && !parts[4]) {
-      const embedded = url.searchParams.get('embedded') === '1' ? await listEmbeddedSubs(entryUrl) : null;
-      return sendJson(res, 200, { added: pl.subs[entryUrl] || [], embedded });
+      const embedded = url.searchParams.get('embedded') === '1' ? await probeTracks(entryUrl) : null;
+      const onDisk = isLocalPath(entryUrl) || !!finishedTorrentFile(pl.items.find((it) => it.url === entryUrl));
+      return sendJson(res, 200, { added: pl.subs[entryUrl] || [], embedded, audio: embedded ? preferredAudio(embedded.audio) : 0, onDisk });
     }
     // POST raw file body (X-Filename header): add a subtitle file
     if (req.method === 'POST' && parts[4] === 'file') {
@@ -1925,6 +2202,16 @@ async function handleApi(req, res, url) {
       return sendJson(res, 200, pl.subs[entryUrl] || []);
     }
     return sendJson(res, 404, { error: 'Unknown endpoint' });
+  }
+
+  // GET /api/playlists/:id/thumb/:index  -> a still from a video on this computer
+  if (req.method === 'GET' && parts[3] === 'thumb') {
+    const item = pl.items[Number(parts[4])];
+    const file = item && await videoThumb(item).catch(() => null);
+    if (!file) return sendJson(res, 404, { error: 'No picture for this video' });
+    res.setHeader('cache-control', 'max-age=86400');
+    res.setHeader('content-type', 'image/jpeg');
+    return fs.createReadStream(file).pipe(res);
   }
 
   // POST /api/playlists/:id/check  { indices: [..] }  (at most 60 per call)
@@ -2321,7 +2608,8 @@ async function handleMedia(req, res, url) {
   }
   const tm = /^\/torrent\/([0-9a-f]{40})\/(\d+)$/i.exec(url.pathname);
   if (tm) { await handleTorrentStream(req, res, tm[1].toLowerCase(), Number(tm[2])); return true; }
-  if (url.pathname === '/transcode') { handleTranscode(req, res, url); return true; }
+  if (url.pathname === '/transcode') { await handleTranscode(req, res, url); return true; }
+  if (/^\/remux(\/|$)/.test(url.pathname)) { await handleRemux(req, res, url, prefix); return true; }
   if (url.pathname.startsWith('/airplay/')) { await handleAirplay(req, res, url, prefix); return true; }
   if (url.pathname === '/proxy') { await handleProxy(req, res, url.searchParams.get('url')); return true; }
 
@@ -2431,6 +2719,8 @@ function startListening(retried) {
 if (require.main === module) {
   startListening(false);
   if (settings.airplay) startLan();
+  fs.rmSync(REMUX_DIR, { recursive: true, force: true }); // left over from last time
+  server.once('listening', () => { resumeTorrents().catch(() => {}); });
 }
 
 module.exports = { parseM3U, rewriteManifest, server };
