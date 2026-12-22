@@ -66,6 +66,7 @@ const ICON_PATHS = {
   tv: '<rect x="3" y="6" width="18" height="13" rx="2.5"/><path d="M8 2.5l4 3.5 4-3.5"/>',
   swap: '<path d="M7 4L3 8l4 4"/><path d="M3 8h14"/><path d="M17 20l4-4-4-4"/><path d="M21 16H7"/>',
   magnet: '<path d="M6 4h4v8a2 2 0 0 0 4 0V4h4v8a6 6 0 0 1-12 0z"/><path d="M6 8h4M14 8h4"/>',
+  dot: '<circle cx="12" cy="12" r="6" fill="currentColor"/>',
   layers: '<path d="M12 3l9 5-9 5-9-5z"/><path d="M3 13l9 5 9-5"/>',
   list: '<path d="M9 6h11M9 12h11M9 18h11"/><path d="M4 6h.01M4 12h.01M4 18h.01"/>',
   question: '<circle cx="12" cy="12" r="9"/><path d="M9.5 9.5a2.5 2.5 0 1 1 3.5 2.3c-.6.3-1 .9-1 1.6v.6"/><path d="M12 17h.01"/>',
@@ -396,7 +397,7 @@ function renderPlaylists() {
     actions.append(mk('close', 'Remove', () => deletePlaylist(pl)));
 
     li.append(name, count, actions);
-    if (pl.torrent) li.append(downloadBar(pl.torrent.infoHash));
+    if (pl.torrent) paintRailBar(li.appendChild(downloadBar(pl.torrent.infoHash)));
     li.addEventListener('click', () => selectPlaylist(pl.id));
     makeReorderable(li, pl.id);
     list.append(li);
@@ -2343,8 +2344,8 @@ function selectSubtitle(key, remember = true) {
   if (video.webkitCurrentPlaybackTargetIsWireless && remember) onAirplayChange(true).catch((err) => toast(err.message));
 }
 
-// Subtitles sit centered, one row up from the bottom edge, whatever position the
-// file asks for. Ones placed at the top stay there, since they avoid text on screen.
+// Subtitles always sit centered at the bottom, whatever position the file asks
+// for. The gap below them is set in style.css (text-track-container).
 const tidiedCues = new WeakSet();
 function tidyCues() {
   for (const { track } of subtitleTracks()) {
@@ -2352,15 +2353,13 @@ function tidyCues() {
     for (const cue of track.cues || []) {
       if (tidiedCues.has(cue)) continue;
       tidiedCues.add(cue);
-      const atTop = typeof cue.line === 'number' && cue.line >= 0 && cue.line < (cue.snapToLines ? 6 : 50);
       try {
         cue.region = null;
         cue.align = 'center';
         cue.position = 'auto';
-        cue.size = 100;
-        if (atTop) continue;
+        cue.size = 90;
         cue.snapToLines = true;
-        cue.line = -1 - String(cue.text).trim().split('\n').length;
+        cue.line = 'auto';
       } catch { /* a track the browser draws itself */ }
     }
   }
@@ -3074,13 +3073,20 @@ function downloadBar(hash) {
   el.className = 'pl-dl';
   el.dataset.hash = hash;
   el.innerHTML = '<div class="bar"><i></i></div><span></span>';
-  paintRailBar(el);
   return el;
 }
 
 function paintRailBar(el) {
   const st = state.torrents[el.dataset.hash];
   el.hidden = !st || st.done;
+  // A filled dot takes the magnet's place once everything is downloaded.
+  const ico = el.parentElement && el.parentElement.querySelector('.pl-ico');
+  const done = !!st && st.done;
+  if (ico && ico.classList.contains('done') !== done) {
+    const now = icon(done ? 'dot' : 'magnet', `pl-ico${done ? ' done' : ''}`);
+    if (done) now.title = 'Downloaded';
+    ico.replaceWith(now);
+  }
   if (el.hidden) return;
   const pct = Math.floor(st.progress * 100);
   el.querySelector('i').style.width = `${pct}%`;
