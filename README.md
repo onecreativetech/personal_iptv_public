@@ -82,7 +82,7 @@ The player opens on **Home**: a featured banner with what's on now on your chann
 The player takes the full width of the page, with the title, what's on now and what's next under it, and the list under that:
 
 - **Live TV** is one grid of channels by time. Use ‹ and › to look earlier or later. The playlist's categories are in the sidebar, under its name. A playlist without a TV guide shows its channels as tiles.
-- **Movies** and **Documentaries** are pictures: a row per category with **View all**, or a grid once you pick a category or search. Upright posters are used when the playlist has them. Finished downloads and dropped videos get a still from the video (needs ffmpeg).
+- **Movies** and **Documentaries** are pictures: a row per category with **View all**, or a grid once you pick a category or search. Upright posters are used when the playlist has them. Finished downloads and dropped videos get a still from the video. If ffmpeg isn't installed, the browser takes it, for formats it can play.
 
 When you go back to a list or to Home, the video keeps playing in a small player in the corner. Click its title to make it large again, or ✕ to stop it. The search bar at the top searches the list you're in.
 
