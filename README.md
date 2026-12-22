@@ -73,13 +73,18 @@ Download the new ZIP and unzip it over the old folder, or run `git pull`. Your `
 
 ## Using it
 
-![Watching a channel with the TV guide](docs/watch.webp)
+![Watching a channel, with the TV guide under the player](docs/watch.webp)
 
 ### Home and watch views
 
-The player opens on **Home**: a featured banner with what's on now on your channels (or your last channel), your playlist's categories, **Continue watching** with progress bars, and an **On now** list. Click anything to start watching. Films and episodes pick up where you left off, and you can remove a card with its ✕. Your watch history stays in this browser only.
+The player opens on **Home**: a featured banner with what's on now on your channels (or your last channel), then rows for **Continue watching** with progress bars, **On now**, and each of your film playlists. Click anything to start watching. Films and episodes pick up where you left off, and you can remove a card with its ✕. Your watch history stays in this browser only.
 
-The watch view has the player and a **TV guide** timeline on the left (when the playlist has a guide), and the channel list on the right. The search bar at the top searches the list you're in, and the country picker sits next to it. Use **Home** in the sidebar to go back; while something plays, the **Now playing** button in the top bar returns to it.
+The player takes the full width of the page, with the title, what's on now and what's next under it, and the list under that:
+
+- **Live TV** is one grid of channels by time. Use ‹ and › to look earlier or later. The playlist's categories are in the sidebar, under its name. A playlist without a TV guide shows its channels as tiles.
+- **Movies** and **Documentaries** are pictures: a row per category with **View all**, or a grid once you pick a category or search. Upright posters are used when the playlist has them. Finished downloads and dropped videos get a still from the video (needs ffmpeg).
+
+When you go back to a list or to Home, the video keeps playing in a small player in the corner. Click its title to make it large again, or ✕ to stop it. The search bar at the top searches the list you're in.
 
 ## Adding playlists
 
@@ -147,16 +152,23 @@ Each tab also has free on-demand sources: **Free shows** (TV), **Free films** (M
 
 ## Torrents
 
-Choose **+ Add playlist → Torrent** and paste a magnet link or pick a `.torrent` file (you can also paste a magnet link in the URL box, or drop `.torrent` files on the window). The torrent's video and audio files become a playlist. Each file starts playing within seconds and keeps downloading in the background. The pieces for the spot you're watching are fetched first, so seeking works too. While a torrent plays, the player shows its peers, download speed and how much of the file is downloaded.
+Choose **+ Add playlist → Torrent** and paste a magnet link or pick a `.torrent` file (you can also paste a magnet link in the URL box, or drop `.torrent` files on the window). The torrent's video and audio files become a playlist. Each file starts playing within seconds. The pieces for the spot you're watching are fetched first, so seeking works too. While a torrent plays, the player shows its peers, download speed and how much of the file is downloaded.
 
+- All of its files download as soon as you add it. What you're watching always comes first: the spot you're at, then the rest of that file, then the files after it. Other torrents wait while the one you're watching or have open is downloading.
+- A bar under the torrent's name in the sidebar shows how far it is, and each file has its own. Unfinished downloads carry on the next time you start the player. A torrent that wouldn't fit on the disk isn't downloaded in full, and says so.
 - Subtitle files that come with the torrent are attached to the matching video automatically.
 - MKV/AVI files the browser can't play are converted with ffmpeg, the same as streams.
 - Downloads are kept in `data/torrents` so they play instantly next time. Removing the playlist deletes them.
-- A torrent nobody has watched for 10 minutes is paused, so it stops sharing. It resumes when you play it again.
+- While a torrent downloads it also shares what it has. A finished one that nobody has watched for 10 minutes is closed, so it stops sharing.
 
 Torrent streaming uses [WebTorrent](https://webtorrent.io). Only add torrents you have the right to download.
 
-## Subtitles
+## Audio language and subtitles
+
+Videos play with **English audio and English subtitles** when they have them. Pick others for a video with the CC button, or change the preferred language there (`off` turns automatic subtitles off).
+
+- Choosing between a file's audio tracks needs ffmpeg, which also makes Dolby and DTS sound playable. The picture isn't converted.
+- Subtitles stored inside a torrent's video turn on once that file has finished downloading, because the whole file has to be read.
 
 Press the CC button under the player (or <kbd>C</kbd>) to pick or add subtitles for whatever is playing:
 
@@ -165,7 +177,7 @@ Press the CC button under the player (or <kbd>C</kbd>) to pick or add subtitles 
 - **OpenSubtitles:** search by title in any language. For local files the player also matches by file hash for exact results. Add a free API key from <https://www.opensubtitles.com/en/consumers> in the subtitle settings (or start with `OSDB_API_KEY=…`).
 - Tracks a stream carries itself (for example HLS subtitles) appear in the same menu.
 
-Set a preferred language and matching subtitles turn on by themselves. The player remembers your choice for each video.
+The player remembers your choice for each video.
 
 ## AirPlay
 

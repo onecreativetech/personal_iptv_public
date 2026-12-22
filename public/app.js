@@ -16,17 +16,19 @@ const state = {
   guide: {},            // entry index -> { now, next } from the TV guide
   guideInfo: null,      // { source, matched, error, loadedAt }
   section: ['movies', 'docs'].includes(localStorage.getItem('ptv.section')) ? localStorage.getItem('ptv.section') : 'tv', // which tab
+  guideShift: 0,        // how far the guide grid is moved from now, in ms
+  torrents: {},         // infoHash -> download progress
   browsing: false,      // the Internet Archive browser is showing instead of a playlist
 };
 
-const PAGE = 300;
+const PAGE = 120;
 if (window.mpegts) mpegts.LoggingControl.applyConfig({ enableAll: false, enableError: false });
 const START_TIMEOUT_MS = 20000;
 
 const $ = (id) => document.getElementById(id);
 
 // Filled in by home.js (the Home dashboard and the top search bar).
-const hooks = { play() {}, started() {}, refresh() {}, syncSearch() {} };
+const hooks = { play() {}, embed() {}, stopped() {}, started() {}, remember() {}, refresh() {}, syncSearch() {}, view() {}, resumeAt: () => 0 };
 const video = $('video');
 const overlay = $('overlay');
 
@@ -181,6 +183,7 @@ async function loadPlaylists(selectId) {
   if (pick && !(state.browsing && !selectId)) await selectPlaylist(pick);
   else if (!pick && !state.browsing) {
     state.current = null;
+    setGuideLayout(false);
     applyFilters();
     openBrowse();
   }
@@ -393,10 +396,72 @@ function renderPlaylists() {
     actions.append(mk('close', 'Remove', () => deletePlaylist(pl)));
 
     li.append(name, count, actions);
+    if (pl.torrent) li.append(downloadBar(pl.torrent.infoHash));
     li.addEventListener('click', () => selectPlaylist(pl.id));
     makeReorderable(li, pl.id);
     list.append(li);
   }
+  renderGroupRail();
+  updateDownloads();
+}
+
+// TV categories, listed under the open source in the rail.
+function renderGroupRail() {
+  for (const el of document.querySelectorAll('.group-rail')) el.remove();
+  if (state.browsing || !state.current || listMode() === 'media') return;
+  const counts = groupCounts();
+  if (counts.length < 2) return;
+  const row = document.createElement('li');
+  row.className = 'group-rail';
+  const ul = document.createElement('ul');
+  const active = $('groupFilter').value;
+  for (const [name, n] of [['', state.current.items.length], ...counts]) {
+    const li = document.createElement('li');
+    if (name === active) li.className = 'on';
+    const l = document.createElement('span');
+    l.textContent = name || 'All channels';
+    l.title = l.textContent;
+    const c = document.createElement('small');
+    c.textContent = n;
+    li.append(l, c);
+    li.addEventListener('click', () => pickGroup(name));
+    ul.append(li);
+  }
+  row.append(ul);
+  const at = state.current.all ? $('browseList').querySelector('.all-sources') : $('playlistList').querySelector(`[data-id="${CSS.escape(state.current.id)}"]`);
+  if (at) at.after(row);
+}
+
+function groupCounts() {
+  const region = $('regionFilter').value;
+  const counts = new Map();
+  for (const it of state.current ? state.current.items : []) {
+    if (it.group && (!region || (region === '-' ? !it.region : it.region === region))) counts.set(it.group, (counts.get(it.group) || 0) + 1);
+  }
+  return [...counts].sort((a, b) => a[0].localeCompare(b[0], undefined, { numeric: true }));
+}
+
+function pickGroup(name) {
+  $('groupFilter').value = name;
+  applyFilters();
+}
+
+// The same categories as chips above films and shows.
+function renderChips() {
+  const box = $('groupChips');
+  const counts = state.current && listMode() === 'media' ? groupCounts() : [];
+  box.hidden = counts.length < 2;
+  const scroll = box.scrollLeft;
+  box.innerHTML = '';
+  if (box.hidden) return;
+  for (const name of ['', ...counts.map((c) => c[0])]) {
+    const b = document.createElement('button');
+    b.textContent = name || 'All';
+    b.setAttribute('aria-pressed', String($('groupFilter').value === name));
+    b.addEventListener('click', () => pickGroup(name));
+    box.append(b);
+  }
+  box.scrollLeft = scroll;
 }
 
 // Every source in the current tab joined into one list. Entries are copies
@@ -431,6 +496,7 @@ async function selectPlaylist(id) {
   state.guideInfo = null;
   setGuideLayout(false);
   if (!pl.all) localStorage.setItem('ptv.lastPlaylist', id);
+  if (pl.torrent) api('/api/torrents/open', { method: 'POST', body: { hash: pl.torrent.infoHash } }).catch(() => {});
   updateSearchPlaceholder();
   renderPlaylists();
   renderRegions();
@@ -488,7 +554,7 @@ function updateGuideStatus() {
   const el = $('guideStatus');
   const info = state.guideInfo;
   if (!state.current || !state.current.epgUrl) {
-    const live = state.current && !state.current.all && state.current.id !== 'dropped-videos' && !state.current.torrent && !(state.current.xtream && state.current.xtream.kind !== 'live');
+    const live = state.current && listMode() !== 'media' && !state.current.all && state.current.id !== 'dropped-videos' && !state.current.torrent && !(state.current.xtream && state.current.xtream.kind !== 'live');
     el.textContent = live ? 'No TV guide. Add one with the calendar button on the playlist.' : '';
   } else if (!info || info.loading) {
     el.textContent = 'Loading TV guide…';
@@ -503,53 +569,93 @@ function fmtTime(ms) {
   return new Date(ms).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
 }
 
-// The "On now" column next to each channel.
-function nowColumn(index) {
-  const col = document.createElement('div');
-  col.className = 'nowcol';
+// The guide grid: channels down the side, three hours across the top.
+const GUIDE_SLOT = 30 * 60000;
+const GUIDE_SPAN = 6 * GUIDE_SLOT;
+const guideStart = () => Math.floor((Date.now() + state.guideShift - GUIDE_SLOT / 2) / GUIDE_SLOT) * GUIDE_SLOT;
+const guidePos = (t) => Math.min(100, Math.max(0, ((t - guideStart()) / GUIDE_SPAN) * 100));
+
+function guideTrack(index) {
+  const track = document.createElement('div');
+  track.className = 'track';
   const g = state.guide[index];
-  const p = g && (g.now || g.next);
-  if (!p) {
-    col.classList.add('empty');
-    col.textContent = '–';
-    return col;
+  const list = g ? g.list || [g.now, g.next].filter(Boolean) : [];
+  const playing = keyOf(state.current.items[index]) === state.playingKey;
+  for (const p of list) {
+    const l = guidePos(p.s), r = guidePos(p.e);
+    if (r - l < 0.4) continue;
+    const now = p.s <= Date.now() && p.e > Date.now();
+    const slot = document.createElement('div');
+    slot.className = `slot-p${now ? ' now' : p.e <= Date.now() ? ' past' : ''}${now && playing ? ' sel' : ''}`;
+    slot.style.cssText = `left:${l}%;width:calc(${r - l}% - 4px)`;
+    slot.title = [p.t || 'Untitled', `${fmtTime(p.s)} – ${fmtTime(p.e)}`, now && g.now ? g.now.d : ''].filter(Boolean).join('\n');
+    const t = document.createElement('b');
+    t.textContent = p.t || 'Untitled';
+    const time = document.createElement('span');
+    time.textContent = `${fmtTime(p.s)} – ${fmtTime(p.e)}${now ? ` · ${Math.max(0, Math.round((p.e - Date.now()) / 60000))} min left` : ''}`;
+    slot.append(t, time);
+    track.append(slot);
   }
-  const t = document.createElement('div');
-  t.className = 'nowcol-title';
-  t.textContent = p.t || 'Untitled';
-  const meta = document.createElement('div');
-  meta.className = 'nowcol-time';
-  if (g.now) {
-    const left = Math.max(0, Math.round((g.now.e - Date.now()) / 60000));
-    meta.textContent = `${fmtTime(g.now.s)} – ${fmtTime(g.now.e)} · ${left} min left`;
-    const bar = document.createElement('div');
-    bar.className = 'nowcol-bar';
-    const fill = document.createElement('span');
-    fill.style.width = `${Math.min(100, Math.max(0, ((Date.now() - g.now.s) / (g.now.e - g.now.s)) * 100))}%`;
-    bar.append(fill);
-    col.append(t, meta, bar);
-  } else {
-    meta.textContent = `Starts ${fmtTime(g.next.s)}`;
-    col.classList.add('later');
-    col.append(t, meta);
+  if (!track.childNodes.length) {
+    track.classList.add('empty');
+    track.textContent = 'No programme info';
   }
-  col.title = [g.now && `Now: ${g.now.t}`, g.now && g.now.d, g.next && `Next at ${fmtTime(g.next.s)}: ${g.next.t}`].filter(Boolean).join('\n');
-  return col;
+  return track;
+}
+
+function renderGuideHead() {
+  const head = $('listHead');
+  head.hidden = listMode() !== 'guide' || !state.filtered.length;
+  $('channelList').style.setProperty('--now', guidePos(Date.now()));
+  const at = Date.now() - guideStart();
+  $('channelList').classList.toggle('no-now', at < 0 || at > GUIDE_SPAN);
+  if (head.hidden) return;
+  head.innerHTML = '';
+  const who = document.createElement('div');
+  who.className = 'guide-nav';
+  const day = document.createElement('span');
+  day.textContent = new Date(guideStart()).toLocaleDateString([], { weekday: 'long', day: 'numeric', month: 'short' });
+  const nav = (label, title, shift, off) => {
+    const b = document.createElement('button');
+    b.textContent = label;
+    b.title = title;
+    b.disabled = off;
+    b.addEventListener('click', () => { state.guideShift = shift; rerenderList(); });
+    return b;
+  };
+  who.append(day,
+    nav('‹', 'Earlier', Math.max(0, state.guideShift - 3 * GUIDE_SLOT), state.guideShift <= 0),
+    nav('Now', 'Back to now', 0, state.guideShift === 0),
+    nav('›', 'Later', state.guideShift + 3 * GUIDE_SLOT, state.guideShift >= 9 * GUIDE_SLOT));
+  const times = document.createElement('div');
+  times.className = 'guide-times';
+  for (let k = 0; k < GUIDE_SPAN / GUIDE_SLOT; k++) {
+    const t = document.createElement('span');
+    t.textContent = fmtTime(guideStart() + k * GUIDE_SLOT);
+    times.append(t);
+  }
+  head.append(who, times);
 }
 
 function setGuideLayout(on) {
   state.hasGuide = on;
-  $('layout').classList.toggle('has-guide', on);
-  $('listHead').hidden = !on;
+  if (!on) state.guideShift = 0;
+}
+
+// How the open list is laid out: TV as a guide grid (or channel tiles when it
+// has no guide), films and shows as pictures.
+function listMode() {
+  if (state.section !== 'tv' || (state.current && state.current.archive)) return 'media';
+  return state.hasGuide ? 'guide' : 'tiles';
 }
 
 function rerenderList() {
-  const list = $('channelList');
-  const scroll = list.scrollTop;
+  const box = $('layout');
+  const scroll = box.scrollTop;
   const rendered = state.rendered;
   applyFilters();
-  while (state.rendered < rendered && state.rendered < state.filtered.length) renderMore();
-  list.scrollTop = scroll;
+  while (state.rendered < rendered && state.rendered < state.units.length) renderMore();
+  box.scrollTop = scroll;
 }
 
 function updateNowPlayingGuide() {
@@ -563,7 +669,7 @@ function updateNowPlayingGuide() {
   const nextEl = $('npNext');
   const src = $('npSource');
   src.innerHTML = '';
-  if (g && g.now) src.append(icon('guide'), document.createTextNode('On now · TV guide'));
+  if (g && g.now) src.textContent = ''; // the title and times say it
   else if (streamTitle) src.append(icon('pulse'), document.createTextNode('On now · from the stream'));
   else src.append(icon('guide'), document.createTextNode('Up next · TV guide'));
   const streamEl = $('npStream');
@@ -875,12 +981,41 @@ function applyFilters() {
         (item.region && regionLabel(item.region).toLowerCase().includes(q)) || guideMatches(index, q)) &&
       (!state.favOnly || state.favorites.has(keyOf(item))) &&
       (!state.playableOnly || !isUnplayable(healthOf(item))));
-  $('channelCount').textContent = state.current
-    ? `${state.filtered.length} of ${items.length} entries`
-    : '';
-  $('channelList').innerHTML = '';
+  const mode = listMode();
+  const plain = !q && !group && !state.favOnly && !state.playableOnly;
+  state.units = state.filtered;
+  if (mode === 'media' && plain && groupCounts().length > 1) {
+    // Nothing picked yet: one row per category.
+    const rows = new Map();
+    for (const f of state.filtered) { const g = f.item.group || 'Other'; if (!rows.has(g)) rows.set(g, []); rows.get(g).push(f); }
+    state.units = [...rows].map(([name, entries]) => ({ shelf: name, entries }));
+  }
+  const list = $('channelList');
+  list.className = `channel-list ${mode === 'media' ? 'media-grid' : mode === 'guide' ? 'guide-grid' : 'tile-grid'}`;
+  list.classList.toggle('shelves', state.units !== state.filtered);
+  list.classList.toggle('posters', mode === 'media' && usesPosters());
+  $('layout').dataset.mode = mode;
+  const local = state.current && (state.current.torrent || state.current.id === 'dropped-videos');
+  $('checkBtn').hidden = $('playableToggle').hidden = !!local;
+  $('listTitle').textContent = group || (state.current ? state.current.name : '');
+  const noun = mode === 'media' ? 'title' : 'channel';
+  $('channelCount').textContent = !state.current ? '' : state.filtered.length === items.length
+    ? `${items.length} ${noun}${items.length === 1 ? '' : 's'}` : `${state.filtered.length} of ${items.length} ${noun}s`;
+  list.innerHTML = '';
   state.rendered = 0;
+  renderGuideHead();
+  renderChips();
+  renderGroupRail();
   renderMore();
+}
+
+// Film libraries come with upright posters; videos from files and free sources
+// have wide pictures or none.
+function usesPosters() {
+  const pl = state.current;
+  if (!pl || pl.archive || pl.torrent || pl.id === 'dropped-videos') return false;
+  const some = state.filtered.slice(0, 200);
+  return some.length > 0 && some.filter(({ item }) => item.logo && !/archive\.org|ytimg/.test(item.logo)).length > some.length / 2;
 }
 
 // ------------------------------------------------------------------ stream status
@@ -987,8 +1122,8 @@ function recordPlayback(item, s, why) {
   pl.health ||= {};
   pl.health[item.url] = { s, why, at: Date.now(), played: true };
   api(`/api/playlists/${srcOf(item).id}/health`, { method: 'POST', body: { url: item.url, s, why } }).catch(() => {});
-  const li = $('channelList').querySelector(`li[data-index="${pl.items.indexOf(item)}"]`);
-  if (li) li.replaceWith(channelRow({ item, index: pl.items.indexOf(item) }));
+  const li = $('channelList').querySelector(`[data-index="${pl.items.indexOf(item)}"]`);
+  if (li) li.replaceWith(listEntry({ item, index: pl.items.indexOf(item) }));
   markPlaying();
   updateHealthStatus();
 }
@@ -1001,20 +1136,21 @@ function guideMatches(index, q) {
 
 const sentinelObserver = new IntersectionObserver((entries) => {
   if (entries.some((e) => e.isIntersecting)) renderMore();
-}, { root: $('channelList'), rootMargin: '400px' });
+}, { root: matchMedia('(max-width: 1000px)').matches ? null : $('layout'), rootMargin: '600px' });
+const listEntry = (f) => (listMode() === 'media' ? mediaCard(f) : channelRow(f));
 
 function renderMore() {
   const list = $('channelList');
   const old = list.querySelector('.sentinel');
   if (old) { sentinelObserver.unobserve(old); old.remove(); }
 
-  const end = Math.min(state.rendered + PAGE, state.filtered.length);
+  const end = Math.min(state.rendered + (state.units === state.filtered ? PAGE : 8), state.units.length);
   const frag = document.createDocumentFragment();
-  for (let i = state.rendered; i < end; i++) frag.append(channelRow(state.filtered[i]));
+  for (let i = state.rendered; i < end; i++) frag.append(state.units[i].shelf ? shelfRow(state.units[i]) : listEntry(state.units[i]));
   state.rendered = end;
   list.append(frag);
 
-  if (state.rendered < state.filtered.length) {
+  if (state.rendered < state.units.length) {
     const s = document.createElement('li');
     s.className = 'sentinel';
     list.append(s);
@@ -1083,14 +1219,16 @@ function channelRow({ item, index }) {
   const flag = flagEl(item.region, 'flag-sm');
   if (flag) (info.children[1] || info.firstChild).prepend(flag);
 
-  li.append(num, logo, info);
-  if (state.hasGuide) li.append(nowColumn(index));
+  const who = document.createElement('div');
+  who.className = 'who';
+  who.append(num, logo, info);
+  li.append(who);
   // Fixed-width slots keep the columns lined up whether or not a row has an icon.
   const stSlot = document.createElement('span');
   stSlot.className = 'slot slot-st';
   const st = statusIcon(index, item);
   if (st) stSlot.append(st);
-  li.append(stSlot);
+  who.append(stSlot);
   const h = healthOf(item);
   if (h && (h.s === 'bad' || h.s === 'offline')) li.classList.add('dim');
   const starSlot = document.createElement('span');
@@ -1100,10 +1238,97 @@ function channelRow({ item, index }) {
     star.title = 'Favorite';
     starSlot.append(star);
   }
-  li.append(starSlot);
+  who.append(starSlot);
+  if (state.hasGuide) li.append(guideTrack(index));
+  cardAction(li, () => (item.series ? openSeries(index) : play(index)), `Play ${item.name}`);
+  return li;
+}
+
+// "Demo.Show.S01E02.Title.1080p.WEB.x264" reads better as "Demo Show S01E02 Title".
+function displayName(item) {
+  if (!item.fileName) return item.name;
+  return cleanTitle(`${item.name}.mkv`) || item.name;
+}
+
+// A film, episode or video as a picture with its details underneath.
+function mediaCard({ item, index }, onPlay) {
+  const li = document.createElement('li');
+  li.className = 'mcard';
+  li.dataset.index = index;
+  if (keyOf(item) === state.playingKey) li.classList.add('playing');
+  const h = healthOf(item);
+  if (h && (h.s === 'bad' || h.s === 'offline')) li.classList.add('dim');
+  const title = displayName(item);
+
+  const thumb = document.createElement('div');
+  thumb.className = 'thumb';
+  thumb.style.cssText = artStyle(title);
+  const mono = document.createElement('span');
+  mono.className = 'thumb-title';
+  mono.textContent = title;
+  thumb.append(mono);
+  const src = srcOf(item);
+  const tor = /^torrent:([0-9a-f]{40})\/(\d+)$/i.exec(item.url);
+  const picture = item.logo || (state.ffmpeg && (tor ? fileProgress(tor) === 1 : isLocal(item.url)) ? `/api/playlists/${src.id}/thumb/${src.index}` : '');
+  if (picture) thumb.prepend(thumbImg(picture));
+
+  if (item.duration > 0) {
+    const d = document.createElement('span');
+    d.className = 'duration';
+    d.textContent = clock(item.duration);
+    thumb.append(d);
+  }
+  const go = document.createElement('span');
+  go.className = 'thumb-play';
+  go.append(icon('play'));
+  thumb.append(go);
+  const seen = watched().get(keyOf(item));
+  if (seen) {
+    const bar = document.createElement('div');
+    bar.className = 'bar seen';
+    bar.innerHTML = '<i></i>';
+    bar.firstChild.style.width = `${seen}%`;
+    thumb.append(bar);
+  }
+
+  const info = document.createElement('div');
+  info.className = 'info';
+  const name = document.createElement('div');
+  name.className = 'name';
+  name.textContent = title;
+  name.title = item.name;
+  const sub = document.createElement('div');
+  sub.className = 'src-line';
+  sub.textContent = [item._plName, item.group, item.size ? fmtBytes(item.size) : ''].filter(Boolean).join(' · ');
+  info.append(name, sub);
+  if (tor) {
+    const dl = document.createElement('div');
+    dl.className = 'dl';
+    dl.dataset.hash = tor[1].toLowerCase();
+    dl.dataset.file = tor[2];
+    dl.innerHTML = '<div class="bar"><i></i></div><span></span>';
+    info.append(dl);
+    paintFileBar(dl);
+  }
+
+  const fav = document.createElement('button');
+  const on = state.favorites.has(keyOf(item));
+  fav.className = `mcard-btn${on ? ' on' : ''}`;
+  fav.title = on ? 'Remove from favorites' : 'Add to favorites';
+  fav.setAttribute('aria-label', fav.title);
+  fav.append(icon(on ? 'starFilled' : 'star'));
+  fav.addEventListener('click', () => {
+    if (!state.favorites.delete(keyOf(item))) state.favorites.add(keyOf(item));
+    saveFavorites();
+    updateFavButton();
+    li.replaceWith(mediaCard({ item, index }, onPlay));
+  });
+  li.append(thumb, info, fav);
+  const st = statusIcon(index, item);
+  if (st && !(h && h.s === 'ok')) sub.prepend(st);
   if (srcOf(item).id === 'dropped-videos') {
     const rm = document.createElement('button');
-    rm.className = 'remove';
+    rm.className = 'mcard-btn remove';
     rm.title = 'Remove this video (deletes the copy the player made)';
     rm.append(icon('close'));
     rm.setAttribute('aria-label', 'Remove');
@@ -1116,7 +1341,78 @@ function channelRow({ item, index }) {
     });
     li.append(rm);
   }
-  li.addEventListener('click', () => (item.series ? openSeries(index) : play(index)));
+  cardAction(li, () => (onPlay ? onPlay(index) : item.series ? openSeries(index) : play(index)), `Play ${title}`);
+  return li;
+}
+
+function thumbImg(src) {
+  const img = document.createElement('img');
+  img.alt = '';
+  img.loading = 'lazy';
+  img.referrerPolicy = 'no-referrer';
+  img.src = src;
+  img.onload = () => img.parentElement && img.parentElement.classList.add('has-img');
+  img.onerror = () => img.remove();
+  return img;
+}
+
+// How far each title was watched, in percent.
+function watched() {
+  const out = new Map();
+  try {
+    for (const e of JSON.parse(localStorage.getItem('ptv.history') || '[]')) if (!e.live && e.dur > 0 && e.pos > 15) out.set(e.key, Math.min(100, (e.pos / e.dur) * 100));
+  } catch { /* no history */ }
+  return out;
+}
+
+// A titled row of cards with arrows and "View all".
+function makeShelf(title, cards, viewAll, count) {
+  const box = document.createElement('section');
+  box.className = 'shelf';
+  const head = document.createElement('div');
+  head.className = 'hd';
+  const h2 = document.createElement('h2');
+  h2.textContent = title;
+  if (count) { const n = document.createElement('small'); n.textContent = count; h2.append(n); }
+  const tools = document.createElement('div');
+  tools.className = 'shelf-tools';
+  if (viewAll) {
+    const b = document.createElement('button');
+    b.className = 'link';
+    b.textContent = 'View all';
+    b.addEventListener('click', viewAll);
+    tools.append(b);
+  }
+  const strip = document.createElement('ul');
+  strip.className = 'strip';
+  strip.append(...cards);
+  const arrow = (dir, label) => {
+    const b = document.createElement('button');
+    b.className = `shelf-arrow ${dir < 0 ? 'left' : ''}`;
+    b.setAttribute('aria-label', label);
+    b.append(icon('chevron'));
+    b.addEventListener('click', () => strip.scrollBy({ left: dir * strip.clientWidth * 0.85, behavior: 'smooth' }));
+    return b;
+  };
+  const back = arrow(-1, 'Scroll back'), next = arrow(1, 'Scroll on');
+  const sync = () => {
+    back.disabled = strip.scrollLeft < 4;
+    next.disabled = strip.scrollLeft + strip.clientWidth > strip.scrollWidth - 4;
+    back.hidden = next.hidden = back.disabled && next.disabled;
+  };
+  strip.addEventListener('scroll', sync, { passive: true });
+  new ResizeObserver(sync).observe(strip);
+  tools.append(back, next);
+  head.append(h2, tools);
+  box.append(head, strip);
+  return box;
+}
+
+// One category as a row that scrolls sideways.
+function shelfRow({ shelf, entries }) {
+  const li = document.createElement('li');
+  li.className = 'shelf-row';
+  li.append(makeShelf(shelf, entries.slice(0, 24).map((f) => mediaCard(f)), shelf === 'Other' ? null : () => pickGroup(shelf), entries.length));
   return li;
 }
 
@@ -1150,14 +1446,14 @@ function placeholderLogo(item) {
 }
 
 function markPlaying() {
-  for (const li of $('channelList').querySelectorAll('li.playing')) li.classList.remove('playing');
+  for (const el of $('channelList').querySelectorAll('.playing')) el.classList.remove('playing');
+  for (const el of $('channelList').querySelectorAll('.slot-p.sel')) el.classList.remove('sel');
   if (!state.current) return;
-  const idx = state.current.items.findIndex((it) => keyOf(it) === state.playingKey);
-  const li = $('channelList').querySelector(`li[data-index="${idx}"]`);
-  if (li) {
-    li.classList.add('playing');
-    li.scrollIntoView({ block: 'nearest' });
-  }
+  const idx = currentIndex();
+  const el = $('channelList').querySelector(`[data-index="${idx}"]`);
+  if (!el) return;
+  el.classList.add('playing');
+  el.querySelector('.slot-p.now')?.classList.add('sel');
 }
 
 // ------------------------------------------------------------------ playback
@@ -1184,18 +1480,20 @@ function guessKind(url) {
   return 'unknown';
 }
 
-function buildAttempts(item) {
+function buildAttempts(item, audio) {
   const url = item.url;
   const h = healthOf(item);
   const transcode = state.ffmpeg ? {
     kind: 'mpegts', transcode: true,
-    src: '/transcode?url=' + encodeURIComponent(url) + (h && /Dolby/.test(h.why) ? '&video=copy' : ''),
+    src: '/transcode?url=' + encodeURIComponent(url) + (h && /Dolby/.test(h.why) ? '&video=copy' : '') + (audio === undefined ? '' : `&audio=${audio}`),
   } : null;
   if (/^(rtmp|rtsp|udp|rtp|mms|srt):/i.test(url)) return transcode ? [transcode] : [];
   const attempts = buildDirectAttempts(url, item);
   if (!transcode) return attempts;
+  // A chosen audio track: ffmpeg swaps the sound and leaves the picture alone.
+  if (needsRemux(item, audio)) attempts.unshift({ kind: 'hls', remux: true, src: `/remux?url=${encodeURIComponent(url)}&audio=${audio}` });
   // Go straight to conversion when we already know the browser can't decode it.
-  if (h && (h.s === 'bad' || /ffmpeg/.test(h.why))) return [transcode, ...attempts];
+  if (h && (h.s === 'bad' || /ffmpeg/.test(h.why)) && !(attempts[0] && attempts[0].remux)) return [transcode, ...attempts];
   return [...attempts, transcode];
 }
 
@@ -1227,11 +1525,12 @@ function startEngine(attempt, onFail, onOk) {
 
   if (kind === 'hls') {
     // Safari plays HLS itself, and only a natively played stream can be sent to AirPlay.
-    if (IS_SAFARI && video.canPlayType('application/vnd.apple.mpegurl')) {
+    if (IS_SAFARI && !attempt.remux && video.canPlayType('application/vnd.apple.mpegurl')) {
       video.src = airplaySrc(src);
       engine = { destroy() {} };
     } else if (window.Hls && Hls.isSupported()) {
-      const hls = new Hls({ enableWorker: true, lowLatencyMode: true, maxBufferLength: 30 });
+      const hls = new Hls({ enableWorker: true, lowLatencyMode: !attempt.remux, maxBufferLength: 30, startPosition: attempt.remux ? 0 : -1,
+        manifestLoadingTimeOut: attempt.remux ? 65000 : 10000, levelLoadingTimeOut: attempt.remux ? 65000 : 10000 });
       hls.on(Hls.Events.ERROR, (_, data) => {
         if (!data.fatal) return;
         if (data.type === Hls.ErrorTypes.MEDIA_ERROR && !hls._recovered) {
@@ -1241,9 +1540,15 @@ function startEngine(attempt, onFail, onOk) {
         }
         onFail(`HLS ${data.details || data.type}`);
       });
+      hls.on(Hls.Events.AUDIO_TRACKS_UPDATED, () => {
+        const want = hls.audioTracks.findIndex((t) => isPreferred(t.lang, t.name) && !/descri|comment/i.test(t.name));
+        if (want >= 0 && !isPreferred((hls.audioTracks[hls.audioTrack] || {}).lang, '')) hls.audioTrack = want;
+        renderAudioList();
+      });
+      hls.on(Hls.Events.AUDIO_TRACK_SWITCHED, () => renderAudioList());
       hls.loadSource(src);
       hls.attachMedia(video);
-      engine = { destroy: () => hls.destroy() };
+      engine = { hls, destroy: () => hls.destroy() };
     } else if (video.canPlayType('application/vnd.apple.mpegurl')) {
       video.src = src; // Safari plays HLS natively
       engine = { destroy() {} };
@@ -1418,7 +1723,8 @@ video.textTracks.addEventListener('addtrack', (e) => {
   });
 });
 
-function play(index) {
+// opts.audio: play this audio track instead of the file's first one.
+function play(index, opts = {}) {
   if (!state.current) return;
   const item = state.current.items[index];
   if (!item) return;
@@ -1432,11 +1738,13 @@ function play(index) {
   updateNowPlaying(item);
   markPlaying();
   stopEngine();
-  if (state.subChoice && !state.subChoice.startsWith('stream:')) state.subChoice = 'off';
-  loadSubtitles(item);
-  updateTorrentStats();
+  state.audio = opts.audio;
+  state.subChoice = 'off';
+  if (opts.audio === undefined) state.tracks = null;
+  loadSubtitles(item).then(() => { if (mySession === session) loadTracks(item, index); });
+  updateDownloads();
 
-  let attempts = buildAttempts(item);
+  let attempts = buildAttempts(item, opts.audio);
   // While AirPlaying, only sources the TV can fetch itself are worth trying.
   if (video.webkitCurrentPlaybackTargetIsWireless) {
     const sendable = attempts.filter((a) => a.kind !== 'mpegts' && !a.transcode);
@@ -1465,7 +1773,7 @@ function play(index) {
     }
     const attempt = attempts[i++];
     state.attempt = attempt;
-    showOverlay(attempt.transcode ? 'Converting with ffmpeg…' : attempt.torrent ? 'Connecting to peers…' : i === 1 ? 'Loading…' : `Retrying${attempt.viaProxy ? ' through the local proxy' : ''}…`);
+    showOverlay(attempt.remux ? 'Switching audio…' : attempt.transcode ? 'Converting with ffmpeg…' : attempt.torrent ? 'Connecting to peers…' : i === 1 ? 'Loading…' : `Retrying${attempt.viaProxy ? ' through the local proxy' : ''}…`);
 
     let settled = false;
     const fail = (why) => { if (settled || mySession !== session) return; settled = true; video.onerror = null; next(why); };
@@ -1483,7 +1791,7 @@ function play(index) {
         : prev && prev.s === 'ok' && !prev.played ? prev.why : 'Played in this browser');
     };
     video.onerror = () => fail(`Media error ${video.error ? video.error.code : ''}`.trim());
-    const limit = attempt.transcode || attempt.torrent ? START_TIMEOUT_MS * 4 : START_TIMEOUT_MS;
+    const limit = attempt.transcode || attempt.torrent || attempt.remux ? START_TIMEOUT_MS * 4 : START_TIMEOUT_MS;
     attemptTimer = setTimeout(() => {
       // Paused but loaded (autoplay blocked) counts as success.
       // While AirPlaying the TV does the loading, so don't tear the source down.
@@ -1534,12 +1842,12 @@ function metaLine(item, attempt) {
   const parts = [];
   if (item.group) parts.push(item.group);
   if (attempt && attempt.torrent) parts.push(attempt.kind === 'native' ? 'Torrent' : `Torrent · ${attempt.kind.toUpperCase()}`);
-  else if (attempt && !attempt.transcode) parts.push(attempt.kind === 'native' ? 'Direct file' : attempt.kind.toUpperCase());
+  else if (attempt && !attempt.transcode && !attempt.remux) parts.push(attempt.kind === 'native' ? 'Direct file' : attempt.kind.toUpperCase());
   return parts.join(' · ');
 }
 
 function updateNowPlaying(item) {
-  $('npTitle').textContent = item.name;
+  $('npTitle').textContent = displayName(item);
   renderMeta(item);
   const logo = $('npLogo');
   if (item.logo) { logo.src = item.logo; logo.hidden = false; logo.onerror = () => { logo.hidden = true; }; }
@@ -1558,7 +1866,6 @@ function step(delta) {
   const idx = currentIndex();
   let pos = state.filtered.findIndex((f) => f.index === idx);
   pos = pos === -1 ? 0 : (pos + delta + state.filtered.length) % state.filtered.length;
-  while (state.rendered <= pos) renderMore();
   play(state.filtered[pos].index);
 }
 
@@ -1650,7 +1957,7 @@ for (const b of document.querySelectorAll('.tab')) b.addEventListener('click', (
 
 let searchTimer;
 $('search').addEventListener('input', () => { clearTimeout(searchTimer); searchTimer = setTimeout(applyFilters, 120); });
-$('groupFilter').addEventListener('change', applyFilters);
+$('groupFilter').addEventListener('change', () => applyFilters());
 $('regionBtn').addEventListener('click', () => openRegionPanel($('regionPanel').hidden));
 $('regionSearch').addEventListener('input', (e) => fillRegionList(e.target.value));
 $('regionSearch').addEventListener('keydown', (e) => {
@@ -1750,11 +2057,7 @@ $('favBtn').addEventListener('click', () => {
   saveFavorites();
   updateFavButton();
   hooks.refresh();
-  const scroll = $('channelList').scrollTop;
-  const rendered = state.rendered;
-  applyFilters();
-  while (state.rendered < rendered && state.rendered < state.filtered.length) renderMore();
-  $('channelList').scrollTop = scroll;
+  rerenderList();
 });
 $('copyBtn').addEventListener('click', async () => {
   const idx = currentIndex();
@@ -1807,8 +2110,24 @@ function clearSubTracks() {
   state.subs = [];
 }
 
+// ---- preferred language (English unless changed in the subtitle settings)
+
+const LANG_CODES = { eng: 'en', english: 'en', spa: 'es', spanish: 'es', por: 'pt', portuguese: 'pt', fre: 'fr', fra: 'fr', french: 'fr',
+  ger: 'de', deu: 'de', german: 'de', ita: 'it', italian: 'it', dut: 'nl', nld: 'nl', jpn: 'ja', japanese: 'ja', kor: 'ko', chi: 'zh', zho: 'zh', rus: 'ru' };
+function langCode(v) {
+  const s = String(v || '').trim().toLowerCase().split(/[-_ (]/)[0];
+  return LANG_CODES[s] || s;
+}
+const preferredLang = () => (state.subLang === 'off' ? 'en' : langCode(state.subLang || 'en'));
+// Goes by the language tag, or by the label when there is no tag ("English").
+function isPreferred(lang, label) {
+  const code = langCode(lang);
+  return code && code !== 'und' ? code === preferredLang() : langCode(label) === preferredLang();
+}
+
 async function loadSubtitles(item) {
   clearSubTracks();
+  state.autoSub = false;
   if (!item || !state.current) return;
   try {
     const r = await api(`/api/playlists/${srcOf(item).id}/subs?url=${encodeURIComponent(item.url)}`);
@@ -1823,13 +2142,112 @@ async function loadSubtitles(item) {
       tr.dataset.sub = sub.id;
       video.append(tr);
     }
-    const remembered = localStorage.getItem(`ptv.sub.${item.url}`);
-    const pref = state.subLang;
-    const pick = state.subs.find((x) => x.id === remembered) || (remembered === 'off' ? null : pref && state.subs.find((x) => x.lang && x.lang.startsWith(pref)));
-    selectSubtitle(pick ? `added:${pick.id}` : remembered === 'off' ? 'off' : state.subChoice && state.subChoice.startsWith('stream:') ? state.subChoice : 'off', false);
+    // What was picked for this video last time, otherwise the preferred language.
+    const last = localStorage.getItem(`ptv.sub.${item.url}`);
+    if (last === 'off') selectSubtitle('off', false);
+    else if (last && last.startsWith('stream:')) selectSubtitle(last, false);
+    else if (last && state.subs.some((x) => x.id === last)) selectSubtitle(`added:${last}`, false);
+    else { state.autoSub = state.subLang !== 'off'; autoSubtitle(); }
   } catch { /* no subtitles */ }
   renderSubsList();
 }
+
+// Turn on subtitles in the preferred language, unless the viewer chose otherwise.
+function autoSubtitle() {
+  if (!state.autoSub) return false;
+  const mine = subtitleTracks().filter((t) => isPreferred(t.track.language, t.label));
+  const pick = mine.find((t) => !/forced|comment/i.test(t.label)) || mine[0];
+  if (pick && pick.key !== state.subChoice) selectSubtitle(pick.key, false);
+  return !!pick;
+}
+
+// Audio and subtitle tracks inside a file on this computer or in a torrent.
+const PLAYABLE_AUDIO = /^(aac|mp3|opus|vorbis|flac|pcm)/;
+async function loadTracks(item, index) {
+  if (!state.ffmpeg || !(isLocal(item.url) || item.url.startsWith('torrent:'))) return;
+  const mine = session;
+  let r;
+  try { r = await api(`/api/playlists/${srcOf(item).id}/subs?url=${encodeURIComponent(item.url)}&embedded=1`); } catch { return; }
+  if (mine !== session || !r.embedded || !r.embedded.available) return;
+  state.tracks = { url: item.url, audio: r.embedded.audio, subs: r.embedded.tracks, duration: r.embedded.duration, onDisk: r.onDisk };
+  renderAudioList();
+  if (state.audio === undefined && !(state.attempt && state.attempt.transcode) && !video.webkitCurrentPlaybackTargetIsWireless) {
+    const saved = localStorage.getItem(`ptv.audio.${item.url}`);
+    const want = saved !== null && r.embedded.audio[saved] ? Number(saved) : r.audio;
+    if (needsRemux(item, want)) return play(index, { audio: want }); // starts again with the right sound
+  }
+  useEmbeddedSubtitles(item);
+}
+
+function needsRemux(item, n) {
+  const a = n !== undefined && state.ffmpeg && state.tracks && state.tracks.url === item.url && state.tracks.audio[n];
+  return !!a && (n > 0 || !PLAYABLE_AUDIO.test(a.codec));
+}
+
+// Subtitles inside the file are taken out once the whole file is on disk,
+// because ffmpeg has to read it from start to end.
+async function useEmbeddedSubtitles(item) {
+  if (!state.autoSub || autoSubtitle()) return;
+  const mine = session;
+  const found = state.tracks.subs.filter((t) => t.text && isPreferred(t.lang, t.title));
+  const t = found.find((x) => !/forced|comment/i.test(x.title)) || found[0];
+  if (!t) return;
+  if (!state.tracks.onDisk) { state.subsWhenDone = item.url; return; }
+  state.subsWhenDone = '';
+  try {
+    await api(`/api/playlists/${srcOf(item).id}/subs/embedded?url=${encodeURIComponent(item.url)}`, { method: 'POST',
+      body: { n: t.n, lang: t.lang, label: [t.title, t.lang.toUpperCase()].filter(Boolean).join(' · ') } });
+    if (mine === session) await loadSubtitles(item);
+  } catch { /* the menu still offers every track */ }
+}
+
+// ---- audio menu
+
+function audioChoices() {
+  if (engine && engine.hls && engine.hls.audioTracks.length > 1) {
+    return engine.hls.audioTracks.map((t, n) => ({ label: t.name || t.lang || `Track ${n + 1}`, note: (t.lang || '').toUpperCase(), on: n === engine.hls.audioTrack, pick: () => { engine.hls.audioTrack = n; } }));
+  }
+  if (video.audioTracks && video.audioTracks.length > 1) {
+    return [...video.audioTracks].map((t, n) => ({ label: t.label || t.language || `Track ${n + 1}`, note: '', on: t.enabled, pick: () => { [...video.audioTracks].forEach((x, k) => { x.enabled = k === n; }); renderAudioList(); } }));
+  }
+  const item = currentItem();
+  if (!item || !state.tracks || state.tracks.url !== item.url || state.tracks.audio.length < 2) return [];
+  return state.tracks.audio.map((a) => ({
+    label: a.title || (a.lang ? new Intl.DisplayNames(['en'], { type: 'language', fallback: 'code' }).of(a.lang) : `Track ${a.n + 1}`), note: a.codec.toUpperCase(), on: a.n === (state.audio || 0),
+    pick: () => {
+      localStorage.setItem(`ptv.audio.${item.url}`, a.n);
+      hooks.remember();
+      play(currentIndex(), { audio: a.n });
+    },
+  }));
+}
+
+function renderAudioList() {
+  const list = audioChoices();
+  $('audioBox').hidden = list.length < 2;
+  $('audioList').innerHTML = '';
+  for (const a of list) {
+    const li = document.createElement('li');
+    if (a.on) li.className = 'selected';
+    const l = document.createElement('span');
+    l.className = 'label';
+    l.textContent = a.label;
+    const n = document.createElement('span');
+    n.className = 'note';
+    n.textContent = a.note;
+    li.append(l, n);
+    li.addEventListener('click', a.pick);
+    $('audioList').append(li);
+  }
+}
+
+// Safari can switch a file's audio track itself.
+video.addEventListener('loadedmetadata', () => {
+  const list = video.audioTracks ? [...video.audioTracks] : [];
+  const want = list.findIndex((t) => isPreferred(t.language, t.label));
+  if (list.length > 1 && want >= 0) list.forEach((t, k) => { t.enabled = k === want; });
+  renderAudioList();
+});
 
 // All selectable tracks: added ones plus the stream's own.
 function subtitleTracks() {
@@ -1851,7 +2269,8 @@ function selectSubtitle(key, remember = true) {
   state.subChoice = key;
   for (const s of subtitleTracks()) s.track.mode = s.key === key ? 'showing' : 'disabled';
   const item = currentItem();
-  if (remember && item) localStorage.setItem(`ptv.sub.${item.url}`, key.startsWith('added:') ? key.slice(6) : 'off');
+  if (remember) state.autoSub = false;
+  if (remember && item) localStorage.setItem(`ptv.sub.${item.url}`, key.replace(/^added:/, ''));
   $('subsBtn').classList.toggle('on', key !== 'off');
   renderSubsList();
   // On AirPlay, subtitles travel inside the stream, so the TV's source changes with them.
@@ -1863,7 +2282,7 @@ function reapplySubtitle() {
   if (state.subChoice) for (const s of subtitleTracks()) s.track.mode = s.key === state.subChoice ? 'showing' : 'disabled';
 }
 video.addEventListener('loadedmetadata', reapplySubtitle);
-video.textTracks.addEventListener('addtrack', () => { reapplySubtitle(); renderSubsList(); });
+video.textTracks.addEventListener('addtrack', () => { reapplySubtitle(); autoSubtitle(); renderSubsList(); });
 
 function renderSubsList() {
   const list = $('subsList');
@@ -1909,12 +2328,13 @@ function toggleSubsPanel(open) {
   $('subsBtn').setAttribute('aria-expanded', String(open));
   if (open) {
     renderSubsList();
+    renderAudioList();
     $('osKey').value = '';
     $('osKey').placeholder = state.osdb ? (state.osdbFromEnv ? 'Set by OSDB_API_KEY' : 'Saved. Type a new key to replace it') : 'Free key from opensubtitles.com/consumers';
     $('subLangPref').value = state.subLang || '';
     const item = currentItem();
     $('osQuery').value = item ? cleanTitle(item.name) : '';
-    $('osLang').value = state.subLang || '';
+    $('osLang').value = preferredLang();
     $('subsSettings').hidden = state.osdb && !!state.subLang;
   }
 }
@@ -2058,7 +2478,7 @@ function showBrowse(which) {
   $('channelView').hidden = true;
   $('archiveView').hidden = which !== 'archive';
   $('freeView').hidden = which !== 'free';
-  $('layout').classList.add('browsing');
+  hooks.view();
   renderPlaylists();
   hooks.syncSearch();
 }
@@ -2090,7 +2510,6 @@ function closeArchive() {
   $('archiveView').hidden = true;
   $('freeView').hidden = true;
   $('channelView').hidden = false;
-  $('layout').classList.remove('browsing');
   hooks.syncSearch();
 }
 
@@ -2496,7 +2915,7 @@ function playEmbed(film, li) {
   const frame = $('embedFrame');
   frame.src = film.embed;
   frame.hidden = false;
-  $('layout').classList.add('embed-playing');
+  hooks.embed(film.title);
   $('npTitle').textContent = film.title;
   const meta = $('npMeta');
   meta.innerHTML = '';
@@ -2513,6 +2932,7 @@ function playEmbed(film, li) {
   const logo = $('npLogo');
   if (film.thumb) { logo.src = film.thumb; logo.hidden = false; } else logo.hidden = true;
   $('npGuide').hidden = true;
+  $('torrentStats').hidden = true;
   markBrowsePlaying(li);
 }
 
@@ -2521,7 +2941,6 @@ function closeEmbed() {
   if (frame.hidden) return;
   frame.src = 'about:blank';
   frame.hidden = true;
-  $('layout').classList.remove('embed-playing');
 }
 
 let archiveTimer;
@@ -2557,35 +2976,92 @@ function fmtBytes(n) {
   return `${n.toFixed(n >= 100 || i === 0 ? 0 : 1)} ${u[i]}`;
 }
 
-// Live peers / speed / progress while a torrent file is playing.
+// ---- download progress: a bar under each torrent in the rail, one under each of
+// its files, and the details under the player.
+
+function downloadBar(hash) {
+  const el = document.createElement('div');
+  el.className = 'pl-dl';
+  el.dataset.hash = hash;
+  el.innerHTML = '<div class="bar"><i></i></div><span></span>';
+  paintRailBar(el);
+  return el;
+}
+
+function paintRailBar(el) {
+  const st = state.torrents[el.dataset.hash];
+  el.hidden = !st || st.done;
+  if (el.hidden) return;
+  const pct = Math.floor(st.progress * 100);
+  el.querySelector('i').style.width = `${pct}%`;
+  el.lastChild.textContent = !st.ready ? 'Finding peers…' : `${pct}% · ${st.note || (st.down ? `${fmtBytes(st.down)}/s` : st.peers ? 'Starting…' : 'No peers yet')}`;
+}
+
+function fileProgress(m) {
+  const st = state.torrents[m[1].toLowerCase()];
+  return !st ? 0 : st.done ? 1 : st.files[Number(m[2])] || 0;
+}
+
+function paintFileBar(el) {
+  const p = fileProgress([null, el.dataset.hash, el.dataset.file]);
+  el.hidden = p === 1 || !state.torrents[el.dataset.hash];
+  el.querySelector('i').style.width = `${p * 100}%`;
+  el.lastChild.textContent = p ? `${Math.floor(p * 100)}%` : 'Queued';
+}
+
 let torrentTimer = null;
-async function updateTorrentStats() {
+async function updateDownloads() {
   clearTimeout(torrentTimer);
-  const item = currentItem();
-  const m = item && /^torrent:([0-9a-f]{40})\/(\d+)$/i.exec(item.url);
-  const el = $('torrentStats');
-  if (!m) { el.hidden = true; return; }
-  try {
-    const r = await api('/api/torrents');
-    const st = r.stats[m[1].toLowerCase()];
-    el.hidden = false;
-    el.innerHTML = '';
-    el.append(icon('magnet'));
-    if (!r.available) el.append(document.createTextNode(r.error));
-    else if (!st) el.append(document.createTextNode('Paused. Press play to resume'));
-    else if (!st.ready) el.append(document.createTextNode(`Finding peers… ${st.peers} connected`));
-    else {
-      const fileProgress = st.files[Number(m[2])] || 0;
-      el.append(document.createTextNode(`${st.peers} peer${st.peers === 1 ? '' : 's'} · ${fmtBytes(st.down)}/s · ${Math.round(fileProgress * 100)}% of this file downloaded`));
-      const bar = document.createElement('span');
-      bar.className = 'tbar';
-      const fill = document.createElement('span');
-      fill.style.width = `${fileProgress * 100}%`;
-      bar.append(fill);
-      el.append(bar);
+  const any = state.playlists.some((p) => p.torrent);
+  if (!any) { $('torrentStats').hidden = true; return; }
+  let r;
+  try { r = await api('/api/torrents'); } catch { torrentTimer = setTimeout(updateDownloads, 5000); return; }
+  clearTimeout(torrentTimer);
+  state.torrents = r.stats;
+  for (const el of document.querySelectorAll('.pl-dl')) paintRailBar(el);
+  for (const el of document.querySelectorAll('.mcard .dl:not([hidden])')) {
+    paintFileBar(el);
+    if (!el.hidden || !state.ffmpeg || !state.torrents[el.dataset.hash]) continue;
+    // Just finished: the card can show a still now.
+    const card = el.closest('.mcard');
+    const item = state.current && state.current.items[card.dataset.index];
+    if (item && item.url.toLowerCase() === `torrent:${el.dataset.hash}/${el.dataset.file}` && !card.querySelector('img')) {
+      card.querySelector('.thumb').prepend(thumbImg(`/api/playlists/${srcOf(item).id}/thumb/${srcOf(item).index}`));
     }
-  } catch { el.hidden = true; }
-  torrentTimer = setTimeout(updateTorrentStats, 2000);
+  }
+  renderTorrentStats(r);
+  const busy = state.playlists.some((p) => p.torrent && !(state.torrents[p.torrent.infoHash] || {}).done);
+  if (busy) torrentTimer = setTimeout(updateDownloads, 2000);
+}
+
+// Peers, speed and progress of the torrent file being played.
+function renderTorrentStats(r) {
+  const el = $('torrentStats');
+  const item = currentItem();
+  const m = item && document.body.dataset.playing && /^torrent:([0-9a-f]{40})\/(\d+)$/i.exec(item.url);
+  if (!m) { el.hidden = true; return; }
+  const st = r.stats[m[1].toLowerCase()];
+  const p = fileProgress(m);
+  if (p === 1 && state.subsWhenDone === item.url) {
+    state.subsWhenDone = '';
+    loadTracks(item, currentIndex());
+  }
+  el.hidden = p === 1;
+  if (el.hidden) return;
+  el.innerHTML = '';
+  el.append(icon('magnet'));
+  if (!r.available) el.append(document.createTextNode(r.error));
+  else if (!st || !st.ready) el.append(document.createTextNode(`Finding peers… ${st ? st.peers : 0} connected`));
+  else {
+    const subs = state.subsWhenDone === item.url ? ' · subtitles turn on when it finishes' : '';
+    el.append(document.createTextNode(`${st.peers} peer${st.peers === 1 ? '' : 's'} · ${fmtBytes(st.down)}/s · ${Math.floor(p * 100)}% of this file downloaded${subs}`));
+    const bar = document.createElement('span');
+    bar.className = 'tbar';
+    const fill = document.createElement('span');
+    fill.style.width = `${p * 100}%`;
+    bar.append(fill);
+    el.append(bar);
+  }
 }
 
 // ------------------------------------------------------------------ drag and drop
@@ -2737,24 +3213,13 @@ api('/api/status').then((st) => {
   state.ffmpeg = !!st.ffmpeg;
   state.osdb = !!st.osdb;
   state.osdbFromEnv = !!st.osdbFromEnv;
-  state.subLang = st.subLang || '';
+  state.subLang = st.subLang || 'en';
   $('ffmpegStatus').textContent = st.ffmpeg
     ? 'ffmpeg is installed, so streams the browser can\'t decode are converted automatically.'
     : 'Install ffmpeg (Mac: brew install ffmpeg, Windows: winget install ffmpeg) and restart the player to convert MPEG-2, HEVC, Dolby audio and RTMP/RTSP streams.';
 }).catch(() => {});
 
-// Restore the last channel's highlight (without autoplaying) after load.
 loadPlaylists().then(() => {
-  const last = localStorage.getItem('ptv.lastPlayed');
-  if (!last || !state.current) return;
-  const idx = state.current.items.findIndex((it) => keyOf(it) === last);
-  if (idx >= 0) {
-    state.playingKey = last;
-    updateNowPlaying(state.current.items[idx]);
-    markPlaying();
-    showOverlay('Click here to resume');
-    overlay.classList.add('clickable');
-    overlay.addEventListener('click', () => play(idx), { once: true });
-  }
+  if (state.current) markPlaying();
 }).catch((err) => toast(err.message));
 
