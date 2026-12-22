@@ -1302,11 +1302,16 @@ const MEDIA_EXT = /\.(mp4|m4v|mkv|webm|mov|avi|ts|m2ts|mts|flv|wmv|mpg|mpeg|vob|
 const SUB_EXT = /\.(srt|vtt|ass|ssa)$/i;
 const TORRENT_IDLE_MS = 10 * 60 * 1000;
 let torrentClient = null;
+let torrentClientStarting = null; // shared, so torrents opened together use one client
 let torrentLoadError = '';
 const torrentUse = new Map(); // infoHash -> last time it was streamed
 
-async function getTorrentClient() {
-  if (torrentClient) return torrentClient;
+function getTorrentClient() {
+  torrentClientStarting ||= startTorrentClient().catch((err) => { torrentClientStarting = null; throw err; });
+  return torrentClientStarting;
+}
+
+async function startTorrentClient() {
   try {
     const { default: WebTorrent } = await import('webtorrent');
     // TCP only: WebTorrent tries uTP first and falls back to TCP only after
@@ -1352,11 +1357,22 @@ async function openTorrent(torrentId, { timeoutMs = 90000 } = {}) {
 }
 
 // Re-open a torrent from its saved .torrent file (or magnet) after a pause or restart.
-async function torrentByHash(hash) {
+// Requests that arrive together share one attempt, because a torrent can't be added twice.
+const torrentsOpening = new Map(); // infoHash -> promise
+function torrentByHash(hash) {
+  if (!torrentsOpening.has(hash)) {
+    torrentsOpening.set(hash, reopenTorrent(hash).finally(() => torrentsOpening.delete(hash)));
+  }
+  return torrentsOpening.get(hash);
+}
+
+async function reopenTorrent(hash) {
   const pl = db.playlists.find((p) => p.torrent && p.torrent.infoHash === hash);
   if (!pl) throw new Error('That torrent is not in any playlist.');
   const saved = torrentFileSaved(hash);
-  const id = fs.existsSync(saved) ? fs.readFileSync(saved) : pl.torrent.magnet;
+  // The saved copy can be empty if the player was closed while writing it.
+  const copy = fs.existsSync(saved) ? fs.readFileSync(saved) : Buffer.alloc(0);
+  const id = copy.length ? copy : pl.torrent.magnet;
   return openTorrent(id);
 }
 
@@ -1443,7 +1459,11 @@ function planDownloads() {
   // Others wait only while the watched file is really arriving, so a file with no peers can't block them.
   const exclusive = watchedFile && watchedFile.progress < 1 && watched.downloadSpeed > 0 ? watched
     : !watchedFile || watchedFile.progress === 1 ? open.find((t) => t.infoHash === opened && t.progress < 1 && t.downloadSpeed > 0) : null;
-  for (const t of open) {
+  // Share out the free space, starting with the torrent in focus. One that doesn't
+  // fit after those before it isn't downloaded in full.
+  let room = spaceForTorrents();
+  const rank = (t) => (t === watched ? 0 : t.infoHash === opened ? 1 : 2);
+  for (const t of [...open].sort((a, b) => rank(a) - rank(b))) {
     const pl = torrentPlaylist(t.infoHash);
     const last = t.pieces.length - 1;
     if (t.progress === 1) {
@@ -1454,8 +1474,10 @@ function planDownloads() {
     }
     let plan;
     const waiting = !!exclusive && exclusive !== t;
-    const room = freeSpace();
-    if (room !== null && t.length - t.downloaded > room - 512 * 1024 * 1024) {
+    const left = t.length * (1 - t.progress);
+    const fits = room === null || left <= room;
+    if (fits && room !== null) room -= left;
+    if (!fits) {
       plan = 'full';
       torrentNotes.set(t.infoHash, 'Not enough disk space');
     } else if (waiting) {
@@ -1483,8 +1505,15 @@ function planDownloads() {
 }
 setInterval(planDownloads, 2000).unref();
 
-function freeSpace() {
-  try { const d = fs.statfsSync(fs.existsSync(TORRENT_DIR) ? TORRENT_DIR : ROOT); return d.bavail * d.bsize; } catch { return null; }
+// Bytes torrents may still use. Some of the disk is always left free: 20 GB, or
+// a tenth of a smaller disk. TORRENT_RESERVE_GB changes that.
+function spaceForTorrents() {
+  try {
+    const d = fs.statfsSync(fs.existsSync(TORRENT_DIR) ? TORRENT_DIR : ROOT);
+    const set = parseFloat(process.env.TORRENT_RESERVE_GB);
+    const reserve = set >= 0 ? set * 1e9 : Math.min(20e9, (d.blocks * d.bsize) / 10);
+    return Math.max(0, d.bavail * d.bsize - reserve);
+  } catch { return null; }
 }
 
 // Carry on with unfinished downloads from last time.
